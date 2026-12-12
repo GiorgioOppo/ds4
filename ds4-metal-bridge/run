@@ -1,0 +1,234 @@
+#!/bin/bash
+# macOS launcher. No installation in /usr/local, no changes to Docker.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+root=$PWD
+mode=${1:-check}
+qwen_file=Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
+model=${2:-"$root/../gguf/$qwen_file"}
+image=${DS4_GL_RUNTIME_IMAGE:-ds4-gl-runtime:bookworm}
+# Only the OS and Mesa come from the runtime image. All DS4 programs are
+# loaded from the checked, read-only /ds4driver mount below.
+archive=${DS4_GL_RUNTIME_TAR:-}
+tools=(libds4metal.so qwen_tile test_opengl bench_opengl ds4-bench ds4-server SHA256SUMS)
+die() { echo "$*" >&2; exit 1; }
+case "$mode" in
+    check|bench|mesa|build|host-test) ;;
+    tile|server|parity) [[ -r "$model" && -f "$model" && "$model" = /* ]] || die "Serve un file GGUF leggibile con percorso assoluto." ;;
+    *) die "Uso: $0 [check | bench | mesa | parity [GGUF] | tile [GGUF] | server [GGUF] | host-test | build]" ;;
+esac
+[[ $(uname -sm) == 'Darwin arm64' ]] || die "Serve un Mac Apple silicon."
+[[ $mode == host-test || $mode == build || -z "$archive" || -f "$archive" ]] || die "Archivio non trovato: $archive"
+cache_mib=1024
+if [[ $mode == server || $mode == parity ]]; then
+    ram_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+    # The limits below are sized for this 60.86 GiB text GGUF. Leave other
+    # models on the previous defaults; the GL and Metal copies are separate.
+    qwen64=0
+    if [[ $ram_bytes -ge 68719476736 ]]; then
+        cache_mib=4608
+        if [[ ${model##*/} == "$qwen_file" && $(stat -f %z "$model") == 65350746112 ]]; then
+            qwen64=1
+            cache_mib=65536
+        fi
+    fi
+    cache_mib=${DS4_METAL_CACHE_MIB:-$cache_mib}
+    [[ $cache_mib =~ ^[1-9][0-9]{0,4}$ && $cache_mib -ge 64 && $cache_mib -le 65536 ]] || die "DS4_METAL_CACHE_MIB deve essere tra 64 e 65536."
+    vm_memory=28G
+    server_args=(/ds4driver/ds4-server --opengl -m /model.gguf --host 0.0.0.0 --port 8000 --ctx 2048)
+    if [[ $qwen64 == 1 && $cache_mib == 65536 ]]; then
+        # DS4 unmaps the n-grams before touching all mapped tensor pages.
+        vm_memory=32G
+        server_args+=(--warm-weights)
+        # Full preload needs ~65.6 GiB inside Linux and another 4.27 GiB
+        # on the Mac. Leave headroom for the OS and transient allocations.
+        if [[ $ram_bytes -ge 103079215104 ]]; then
+            vm_memory=72G
+            server_args+=(--ngrams-in-ram)
+        fi
+    fi
+    # Avoid loading a second large model if the default DS4 port is in use.
+    if curl -fsS --noproxy '*' --max-time 2 http://127.0.0.1:8000/v1/models 2>/dev/null | grep -qi 'qwen4-35b-a3b'; then
+        die "Qwen4 è già in esecuzione sulla porta 8000. Evito di caricare due copie del modello."
+    fi
+    if lsof -nP -iTCP:18080 -sTCP:LISTEN >/dev/null 2>&1; then die "La porta locale 18080 è occupata."; fi
+fi
+make -s all
+tmp=$(mktemp -d /private/tmp/ds4metal.XXXXXXXX)
+sock=$tmp/gpu.sock
+session="ds4metal-${tmp##*.}"
+owns=0
+host_pid=
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    if [[ $mode == server && -n "$host_pid" && $rc != 0 ]]; then
+        "$cli" stop "$session" >/dev/null 2>&1
+    fi
+    if [[ -n "$host_pid" ]]; then
+        kill "$host_pid" 2>/dev/null
+        wait "$host_pid" 2>/dev/null
+    fi
+    if [[ $owns == 1 ]]; then
+        # Never stop a different user's installation or a service we did not start.
+        if "$cli" system status 2>/dev/null | grep -Fq "$tmp/data/"; then
+            if ! "$cli" system stop >"$tmp/stop.log" 2>&1; then
+                echo "Controlla $tmp/stop.log prima di rimuovere i dati temporanei." >&2
+                exit 1
+            fi
+        else
+            echo "Stato dei servizi incerto. Conservo la cartella $tmp." >&2
+            exit 1
+        fi
+    fi
+    if [[ "$tmp" == /private/tmp/ds4metal.???????? ]]; then rm -rf -- "$tmp"; fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+start_host() {
+    # One GPU service per invocation. It receives tensors, never the GGUF path.
+    DS4_METAL_CACHE_MIB="$cache_mib" .build/ds4-metal-host "$sock" 2> >(tee "$tmp/host.log" >&2) &
+    host_pid=$!
+    for ((i=0;i<200;i++)); do
+        if [[ -S "$sock" ]]; then break; fi
+        kill -0 "$host_pid" 2>/dev/null || die "Avvio Metal fallito."
+        sleep 0.1
+    done
+    [[ -S "$sock" ]] || die "Socket Metal non disponibile."
+}
+if [[ $mode == host-test ]]; then
+    make -s reference
+    start_host
+    python3 tests/protocol.py "$sock"
+    exit 0
+fi
+
+# Use an existing CLI or extract the signed Apple 1.7.1 package for this run.
+cli=${CONTAINER_BIN:-$(command -v container || true)}
+if [[ -z "$cli" ]]; then
+    pkg="$root/.build/apple-container.pkg"
+    if [[ ! -f "$pkg" ]]; then
+        echo "Scarico la CLI ufficiale di Apple Container 1.7.1 nella cache del progetto." >&2
+        curl -fsSL --retry 2 -o "$tmp/apple.pkg" https://github.com/apple/container/releases/download/1.7.1/container-1.7.1-installer-signed.pkg
+        pkg="$tmp/apple.pkg"
+    fi
+    [[ $(shasum -a 256 "$pkg" | cut -d' ' -f1) == b6739caf3d47ca53a78f1a7edf32521420a75c7941838c3cefa75f30b80f5a97 ]] || die "Hash CLI non valido"
+    pkgutil --check-signature "$pkg" > "$tmp/pkg-signature.txt" || die "Firma del pacchetto Apple non valida."
+    if [[ $pkg == "$tmp/apple.pkg" ]]; then cp "$pkg" "$root/.build/apple-container.pkg"; fi
+    pkgutil --expand-full "$pkg" "$tmp/apple"
+    cli=$tmp/apple/Payload/bin/container
+fi
+[[ -x "$cli" ]] || die "CLI non utilizzabile: $cli"
+if ! "$cli" system status >"$tmp/status" 2>&1; then
+    grep -q 'not running and not registered' "$tmp/status" || { cat "$tmp/status" >&2; exit 1; }
+    owns=1
+    "$cli" system start --install-root "$(dirname "$(dirname "$cli")")" --app-root "$tmp/data" \
+        --log-root "$tmp/logs" --enable-kernel-install --timeout 90
+fi
+
+if [[ $mode == build ]]; then
+    # Only the compiler container has network access. No GPU or model is mounted.
+    mkdir -p "$tmp/project/guest" "$tmp/project/tests" "$tmp/src" "$tmp/out"
+    cp guest/{Makefile,shaders.sh,bridge.c,build-linux.sh} "$tmp/project/guest/"
+    cp tests/qwen_tile.c "$tmp/project/tests/"
+    mkdir "$tmp/src/tests"
+    cp ../*.{c,h,inc} ../Makefile "$tmp/src/"
+    cp -R ../third_party "$tmp/src/"
+    cp ../tests/{test_opengl,bench_opengl}.c "$tmp/src/tests/"
+    "$cli" run --rm --name "$session" --cpus 3 --memory 3G \
+        -v "$tmp/src:/src:ro" -v "$tmp/project:/project:ro" -v "$tmp/out:/out" \
+        docker.io/library/debian:bookworm-slim /bin/sh -eu -c '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential libegl-dev libgl-dev >/dev/null
+            sh /project/guest/build-linux.sh'
+    mkdir -p linux-arm64
+    for file in "${tools[@]}"; do cp "$tmp/out/$file" linux-arm64/; done
+    chmod 755 linux-arm64/{qwen_tile,test_opengl,bench_opengl,ds4-bench,ds4-server}
+    (cd linux-arm64 && shasum -a 256 -c SHA256SUMS)
+    exit 0
+fi
+
+# Stage under /private/tmp so the helpers need no access to Documents.
+mkdir "$tmp/driver"
+for file in "${tools[@]}"; do cp "linux-arm64/$file" "$tmp/driver/"; done
+chmod 755 "$tmp/driver/"{qwen_tile,test_opengl,bench_opengl,ds4-bench,ds4-server}
+(cd "$tmp/driver" && shasum -a 256 -c SHA256SUMS)
+if [[ -n "$archive" ]]; then
+    image=ds4-opengl:3547ef9-arm64
+    cp "$archive" "$tmp/image.tar"
+    [[ $(shasum -a 256 "$tmp/image.tar" | cut -d' ' -f1) == e6cd5b06dbdbd34bd423e718903b449acc50436fecbdc9ec36aba8692586671b ]] || die "Hash immagine DS4 non valido."
+    "$cli" image load --input "$tmp/image.tar"
+fi
+
+if [[ $mode == mesa ]]; then
+    # Exercise GLSL directly, without the Metal adapter.
+    "$cli" run --rm --network none --cpus 6 --memory 2G -v "$tmp/driver:/ds4driver:ro" \
+        -e EGL_PLATFORM=surfaceless -e LIBGL_ALWAYS_SOFTWARE=1 "$image" /bin/sh -ec '
+            /ds4driver/test_opengl
+            DS4_OPENGL_CACHE_MIB=0 /ds4driver/test_opengl
+            /ds4driver/bench_opengl'
+    exit 0
+fi
+
+start_host
+common=(--rm -v "$sock:/run/ds4-metal.sock" -v "$tmp/driver:/ds4driver:ro" -e LD_PRELOAD=/ds4driver/libds4metal.so)
+verify_host() {
+    for ((i=0;i<50;i++)); do
+        if grep -Eq "$1" "$tmp/host.log"; then return 0; fi
+        sleep 0.1
+    done
+    die "Nessuna conferma dei calcoli richiesti da Metal."
+}
+case "$mode" in
+    check)
+        for cache in 512 0; do
+            "$cli" run "${common[@]}" --network none --cpus 3 --memory 2G \
+                -e "DS4_OPENGL_CACHE_MIB=$cache" "$image" /ds4driver/test_opengl
+            if [[ $cache == 512 ]]; then
+                verify_host 'Metal completed Q8_0=[1-9][0-9]* BF16=[1-9][0-9]* cache_hits=[1-9][0-9]* cache_bytes=[1-9][0-9]* gpu_us=[1-9]'
+            else
+                verify_host 'Metal completed Q8_0=[1-9][0-9]* BF16=[1-9][0-9]* cache_hits=0 cache_bytes=0 gpu_us=[1-9]'
+            fi
+        done
+        echo "Verifica completata su Metal con e senza cache."
+        ;;
+    parity)
+        cp ../tests/test_opengl_qwen4.sh "$tmp/driver/"
+        "$cli" run "${common[@]}" --network none --cpus 6 --memory "$vm_memory" \
+            -v "$model:/model.gguf:ro" -e DS4_OPENGL_PROFILE=1 \
+            -e "DS4_METAL_CACHE_MIB=$cache_mib" -e "DS4_OPENGL_CACHE_MIB=$cache_mib" \
+            "$image" /bin/sh -ec 'cd /ds4driver && sh test_opengl_qwen4.sh /model.gguf'
+        verify_host 'Metal completed BF16 rows=[0-9]+ tokens=3 on Apple'
+        ;;
+    bench)
+        "$cli" run "${common[@]}" --network none --cpus 6 --memory 2G "$image" /ds4driver/bench_opengl
+        verify_host 'Metal completed Q8_0=[1-9][0-9]* BF16=[1-9][0-9]* cache_hits=[1-9][0-9]* cache_bytes=[1-9][0-9]* gpu_us=[1-9]'
+        ;;
+    tile)
+        python3 tests/extract_tile.py "$model" "$tmp/tile.bf16"
+        "$cli" run "${common[@]}" --network none --cpus 3 --memory 2G \
+            -v "$tmp/tile.bf16:/tile.bf16:ro" "$image" /ds4driver/qwen_tile /tile.bf16
+        verify_host 'Metal completed Q8_0=0 BF16=2 cache_hits=1 cache_bytes=1048576 gpu_us=[1-9]'
+        ;;
+    server)
+        if [[ -n ${DS4_QWEN4_PREFILL_CHUNK:-} ]]; then
+            [[ $DS4_QWEN4_PREFILL_CHUNK =~ ^[1-9][0-9]*$ ]] || die "Dimensione del blocco non valida."
+            server_args+=(--prefill-chunk "$DS4_QWEN4_PREFILL_CHUNK")
+        fi
+        common+=(-e DS4_OPENGL_PROFILE=1 -e "DS4_METAL_CACHE_MIB=$cache_mib" -e "DS4_OPENGL_CACHE_MIB=$cache_mib")
+        # Refuse to start a large model if the preload was ignored by the
+        # dynamic loader. Verify the same image, socket, cache and actual GPU.
+        "$cli" run "${common[@]}" --network none --cpus 3 --memory 2G "$image" /ds4driver/test_opengl
+        verify_host 'Metal completed Q8_0=[1-9][0-9]* BF16=[1-9][0-9]* cache_hits=[1-9][0-9]* cache_bytes=[1-9][0-9]* gpu_us=[1-9]'
+        echo "DS4 OpenGL + Metal. API locale su http://127.0.0.1:18080 una volta caricato il modello."
+        echo "Limite cache per lato: $cache_mib MiB. VM: $vm_memory. ${server_args[*]}"
+        "$cli" run "${common[@]}" --name "$session" --cpus 6 --memory "$vm_memory" \
+            -p 127.0.0.1:18080:8000 -v "$model:/model.gguf:ro" \
+            "$image" "${server_args[@]}"
+        ;;
+esac

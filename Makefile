@@ -420,6 +420,7 @@ help:
 	@echo "  make rocm                Alias for make strix-halo"
 	@echo "  make opengl              Build Linux OpenGL 4.3 + host inference (DeepSeek V4, Qwen4-35B)"
 	@echo "  make test-opengl         Compare Q8_0 and BF16 projections against CPU without a model"
+	@echo "  make bench-opengl        Measure warm Q8_0 and BF16 projections without a model"
 	@echo "  make test-mxfp4-rocm     Build and run the synthetic ROCm MXFP4 MoE test"
 	@echo "  make test-rocm           Core regression suite on ROCm-only hosts"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
@@ -453,7 +454,7 @@ rocm: strix-halo
 
 # No graph backend or CUDA toolchain is required. Keep build-specific objects
 # separate so switching between 'make cpu' and 'make opengl' is safe.
-.PHONY: opengl test-opengl
+.PHONY: opengl test-opengl bench-opengl
 OPENGL_FLAGS = $(CFLAGS) -DDS4_NO_GPU -DDS4_OPENGL
 OPENGL_LIBS = $(LDLIBS) -lEGL -lGL
 HOST_OBJS = $(filter-out ds4_cpu.o,$(CPU_CORE_OBJS))
@@ -484,6 +485,12 @@ tests/ds4_opengl.o: ds4_opengl.c ds4_opengl.h
 
 tests/test_opengl: tests/test_opengl.o tests/ds4_opengl.o $(HOST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(OPENGL_LIBS)
+
+tests/bench_opengl: tests/bench_opengl.c ds4_opengl.o ds4_opengl.h
+	$(CC) $(CFLAGS) -o $@ $< ds4_opengl.o $(OPENGL_LIBS)
+
+bench-opengl: tests/bench_opengl
+	./tests/bench_opengl
 
 test-opengl: tests/test_opengl
 	./tests/test_opengl
@@ -1595,7 +1602,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
-	rm -f tests/test_opengl tests/test_opengl.d *_gl.d
+	rm -f tests/test_opengl tests/bench_opengl tests/test_opengl.d *_gl.d
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

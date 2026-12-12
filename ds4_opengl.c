@@ -17,7 +17,8 @@
 #define DS4_OPENGL_TILE_BYTES (64u << 20)
 #endif
 
-/* One workgroup per (token, output row). Each lane handles one Q8_0 block.
+/* One workgroup per (token, output row). Each lane handles up to four
+ * Q8_0 blocks per pass, carrying the overlapping word between loads.
  * A block starts on a halfword boundary, so the scale and the following
  * signed bytes alternate alignment. Never read past the final packed word.
  * Sum in block order to follow the scalar reference even on wide rows. */
@@ -32,38 +33,44 @@ static const char *q8_source =
     "layout(location=1) uniform uint groups;\n"
     "layout(location=2) uniform uint rank;\n"
     "layout(location=3) uniform uint row0;\n"
-    "shared float partial[64];\n"
+    "shared float partial[256];\n"
+    "ivec4 bytes4(int v) {\n"
+    "    return ivec4(bitfieldExtract(v, 0, 8), bitfieldExtract(v, 8, 8),\n"
+    "                 bitfieldExtract(v, 16, 8), bitfieldExtract(v, 24, 8));\n"
+    "}\n"
     "void main() {\n"
     "    uint row = gl_WorkGroupID.x, token = gl_WorkGroupID.y;\n"
     "    uint lane = gl_LocalInvocationID.x;\n"
     "    uint xb = (token * groups + (row0 + row) / rank) * blocks;\n"
     "    precise float sum = 0.0;\n"
-    "    for (uint base = 0u; base < blocks; base += 64u) {\n"
-    "        uint b = base + lane;\n"
-    "        if (b < blocks) {\n"
+    "    for (uint base = 0u; base < blocks; base += 256u) {\n"
+    "        uint count = min(256u, blocks - base);\n"
+    "        for (uint k = lane; k < count; k += 64u) {\n"
+    "            uint b = base + k;\n"
     "            uint h = (row * blocks + b) * 17u;\n"
-    "            float d = unpackHalf2x16(w[h / 2u])[h & 1u];\n"
-    "            uint p = (h + 1u) / 2u;\n"
-    "            int dot8 = 0;\n"
+    "            uint p = h >> 1u;\n"
+    "            uint head = w[p];\n"
+    "            float d = unpackHalf2x16(head)[h & 1u];\n"
+    "            ivec4 acc = ivec4(0);\n"
     "            for (uint i = 0u; i < 8u; i++) {\n"
-    "                uint q = w[p+i];\n"
-    "                if ((h & 1u) == 0u) q = (q >> 16) | (w[p+i+1u] << 16);\n"
-    "                int a = x[(xb+b)*8u+i];\n"
-    "                for (int j = 0; j < 32; j += 8)\n"
-    "                    dot8 += bitfieldExtract(int(q), j, 8) * bitfieldExtract(a, j, 8);\n"
+    "                uint next = w[p + i + 1u];\n"
+    "                uint q = (h & 1u) != 0u ? next : (head >> 16) | (next << 16);\n"
+    "                acc += bytes4(int(q)) * bytes4(x[(xb + b) * 8u + i]);\n"
+    "                head = next;\n"
     "            }\n"
-    "            partial[lane] = (d * scale[xb+b]) * float(dot8);\n"
+    "            int dot8 = (acc.x + acc.y) + (acc.z + acc.w);\n"
+    "            partial[k] = (d * scale[xb+b]) * float(dot8);\n"
     "        }\n"
     "        barrier();\n"
-    "        if (lane == 0u) for (uint i = 0u; i < min(64u, blocks-base); i++) sum += partial[i];\n"
-    "        barrier();\n"
+    "        if (lane == 0u) for (uint i = 0u; i < count; i++) sum += partial[i];\n"
+    "        if (base + count < blocks) barrier();\n"
     "    }\n"
     "    if (lane == 0u) y[token * gl_NumWorkGroups.x + row] = sum;\n"
     "}\n";
 
-/* Qwen BF16 projections use F32 inputs and a double accumulator, like the
- * reference. Each lane reads contiguous pairs of BF16 weights in one word.
- * Odd widths can start a row halfway through a word. */
+/* Keep a row's weight words hot across tokens. The matrix and input vectors
+ * are compact, including for the final tile. Use two independent FP64 sums
+ * and a two-stage reduction to avoid a serial 64-term loop on lane zero. */
 static const char *bf16_source =
     "#version 430 core\n"
     "layout(local_size_x=64) in;\n"
@@ -73,27 +80,36 @@ static const char *bf16_source =
     "layout(location=0) uniform uint width;\n"
     "shared double partial[64];\n"
     "void main() {\n"
-    "    uint row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;\n"
-    "    uint start = row * width;\n"
-    "    double sum = 0.0;\n"
+    "    uint lane = gl_LocalInvocationID.x;\n"
+    "    uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;\n"
+    "    uint row = id / gl_NumWorkGroups.y, token = id % gl_NumWorkGroups.y;\n"
+    "    uint start = row * width, xb = token * width;\n"
+    "    dvec2 sum = dvec2(0.0);\n"
     "    if ((width & 1u) == 0u) {\n"
     "        for (uint i = 2u*lane; i < width; i += 128u) {\n"
     "            uint pair = w[(start+i)/2u];\n"
-    "            sum += double(uintBitsToFloat(pair << 16)) * double(x[i]);\n"
-    "            sum += double(uintBitsToFloat(pair & 0xffff0000u)) * double(x[i+1u]);\n"
+    "            sum.x += double(uintBitsToFloat(pair << 16)) * double(x[xb+i]);\n"
+    "            sum.y += double(uintBitsToFloat(pair & 0xffff0000u)) * double(x[xb+i+1u]);\n"
     "        }\n"
     "    } else {\n"
     "        for (uint i = lane; i < width; i += 64u) {\n"
     "            uint h = start+i, word = w[h/2u];\n"
     "            uint bits = (h & 1u) == 0u ? word << 16 : word & 0xffff0000u;\n"
-    "            sum += double(uintBitsToFloat(bits)) * double(x[i]);\n"
+    "            sum.x += double(uintBitsToFloat(bits)) * double(x[xb+i]);\n"
     "        }\n"
     "    }\n"
-    "    partial[lane] = sum;\n"
+    "    partial[lane] = sum.x + sum.y;\n"
+    "    barrier();\n"
+    "    if (lane < 8u) {\n"
+    "        double v = partial[lane];\n"
+    "        for (uint i = 8u; i < 64u; i += 8u) v += partial[lane+i];\n"
+    "        partial[lane] = v;\n"
+    "    }\n"
     "    barrier();\n"
     "    if (lane == 0u) {\n"
-    "        for (uint i = 1u; i < 64u; i++) sum += partial[i];\n"
-    "        y[row] = float(sum);\n"
+    "        double v = partial[0];\n"
+    "        for (uint i = 1u; i < 8u; i++) v += partial[i];\n"
+    "        y[token * gl_NumWorkGroups.x + row] = float(v);\n"
     "    }\n"
     "}\n";
 
@@ -244,7 +260,7 @@ void ds4_opengl_close(ds4_opengl *gl) {
 }
 
 uint64_t ds4_opengl_dispatches(const ds4_opengl *gl) {
-    return gl->dispatches;
+    return __atomic_load_n(&gl->dispatches, __ATOMIC_RELAXED);
 }
 
 static void bind_buffer(ds4_opengl *gl, unsigned binding, const void *data, size_t bytes) {
@@ -287,6 +303,28 @@ static size_t min_size(size_t a, size_t b) {
     return a < b ? a : b;
 }
 
+/* Both kernels return token-major rows. A split matrix needs a strided
+ * scatter on the host. A complete matrix or a single token is contiguous. */
+static bool dispatch_tile(ds4_opengl *gl, float *out, size_t rows, size_t nr, size_t nt) {
+    const size_t bytes = nt * nr * sizeof(float);
+    bind_buffer(gl, 3, NULL, bytes);
+    if (glGetError() != GL_NO_ERROR) return false;
+    glDispatchCompute(nr, nt, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    if (nt == 1 || nr == rows) {
+        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, bytes, out);
+    } else {
+        const float *y = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, bytes, GL_MAP_READ_BIT);
+        if (!y) return false;
+        for (size_t i = 0; i < nt; i++)
+            memcpy(out + i * rows, y + i * nr, nr * sizeof(float));
+        if (!glUnmapBuffer(GL_SHADER_STORAGE_BUFFER)) return false;
+    }
+    if (glGetError() != GL_NO_ERROR) return false;
+    __atomic_fetch_add(&gl->dispatches, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
 static bool project_q8(ds4_opengl *gl, float *out, const uint8_t *weights,
                     const int8_t *xq, const float *scales, size_t blocks,
                     size_t groups, size_t rank, size_t tokens) {
@@ -309,19 +347,9 @@ static bool project_q8(ds4_opengl *gl, float *out, const uint8_t *weights,
         glUniform1ui(3, r);
         for (size_t t = 0; t < tokens; t += token_cap) {
             const size_t nt = min_size(tokens - t, token_cap);
-            const size_t bytes = nt * nr * sizeof(float);
             bind_buffer(gl, 1, xq + t * stride * 32, nt * stride * 32);
             bind_buffer(gl, 2, scales + t * stride, nt * stride * sizeof(float));
-            bind_buffer(gl, 3, NULL, bytes);
-            if (glGetError() != GL_NO_ERROR) return false;
-            glDispatchCompute(nr, nt, 1);
-            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-            const float *y = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, bytes, GL_MAP_READ_BIT);
-            if (!y) return false;
-            for (size_t i = 0; i < nt; i++)
-                memcpy(out + (t+i)*rows + r, y + i*nr, nr * sizeof(float));
-            if (!glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) || glGetError() != GL_NO_ERROR) return false;
-            gl->dispatches++;
+            if (!dispatch_tile(gl, out + t * rows + r, rows, nr, nt)) return false;
         }
     }
     return true;
@@ -354,7 +382,7 @@ static bool end_projection(ds4_opengl *gl, bool ok) {
 bool ds4_opengl_q8_0(ds4_opengl *gl, float *out, const uint8_t *weights,
                      const int8_t *xq, const float *scales, uint64_t blocks,
                      uint64_t groups, uint64_t rank, uint64_t tokens) {
-    if (!gl || !groups || !rank || !blocks || !tokens ||
+    if (!gl || !out || !weights || !xq || !scales || !groups || !rank || !blocks || !tokens ||
         blocks > DS4_OPENGL_TILE_BYTES / 34 || groups > DS4_OPENGL_TILE_BYTES / 32 / blocks ||
         rank > UINT32_MAX / groups || tokens > SIZE_MAX / (groups * rank) / sizeof(float) ||
         tokens > SIZE_MAX / (groups * blocks) / 32 || groups * rank > SIZE_MAX / (blocks * 34))
@@ -363,34 +391,38 @@ bool ds4_opengl_q8_0(ds4_opengl *gl, float *out, const uint8_t *weights,
     return end_projection(gl, project_q8(gl, out, weights, xq, scales, blocks, groups, rank, tokens));
 }
 
-bool ds4_opengl_bf16(ds4_opengl *gl, float *out, const uint16_t *weights,
-                     const float *x, uint64_t width, uint64_t rows) {
-    if (!gl || !out || !weights || !x || !width || !rows ||
-        width > DS4_OPENGL_TILE_BYTES / sizeof(float) || rows > SIZE_MAX / sizeof(float) ||
-        rows > SIZE_MAX / width / sizeof(*weights)) return false;
+bool ds4_opengl_bf16_batch(ds4_opengl *gl, float *out, const uint16_t *weights,
+                           const float *x, uint64_t width, uint64_t rows, uint64_t tokens) {
+    if (!gl || !out || !weights || !x || !width || !rows || !tokens ||
+        width > DS4_OPENGL_TILE_BYTES / sizeof(float) || rows > SIZE_MAX / width / sizeof(*weights) ||
+        tokens > SIZE_MAX / sizeof(float) / rows || tokens > SIZE_MAX / sizeof(float) / width)
+        return false;
     if (!begin_projection(gl)) return false;
     const size_t row_bytes = width * sizeof(*weights);
-    const size_t row_cap = min_size(65535, min_size(DS4_OPENGL_TILE_BYTES / row_bytes,
-                                                    DS4_OPENGL_TILE_BYTES / sizeof(float)));
+    const size_t floats = DS4_OPENGL_TILE_BYTES / sizeof(float);
+    const size_t row_cap = min_size(65535, min_size(DS4_OPENGL_TILE_BYTES / row_bytes, floats));
+    const size_t tile_rows = min_size(rows, row_cap);
+    const size_t token_cap = min_size(DS4_OPENGL_BATCH, min_size(floats / width, floats / tile_rows));
     glUseProgram(gl->bf16_program);
     glUniform1ui(0, width);
-    bind_buffer(gl, 1, x, width * sizeof(float));
-    for (size_t r = 0; r < rows; r += row_cap) {
-        const size_t nr = min_size(rows - r, row_cap);
-        const size_t bytes = nr * sizeof(float);
-        bind_weights(gl, (const uint8_t *)weights + r * row_bytes, nr * row_bytes);
-        bind_buffer(gl, 3, NULL, bytes);
-        if (glGetError() != GL_NO_ERROR) return end_projection(gl, false);
-        glDispatchCompute(nr, 1, 1);
-        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-        glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, bytes, out + r);
-        if (glGetError() != GL_NO_ERROR) return end_projection(gl, false);
-        gl->dispatches++;
+    for (size_t t = 0; t < tokens; t += token_cap) {
+        const size_t nt = min_size(tokens - t, token_cap);
+        bind_buffer(gl, 1, x + t * width, nt * width * sizeof(float));
+        for (size_t r = 0; r < rows; r += row_cap) {
+            const size_t nr = min_size(rows - r, row_cap);
+            bind_weights(gl, (const uint8_t *)weights + r * row_bytes, nr * row_bytes);
+            if (!dispatch_tile(gl, out + t * rows + r, rows, nr, nt)) return end_projection(gl, false);
+        }
     }
     if (!gl->bf16_logged) {
-        fprintf(stderr, "ds4: OpenGL BF16 projection completed (%zu rows, %zu columns)\n",
-                (size_t)rows, (size_t)width);
+        fprintf(stderr, "ds4: OpenGL BF16 projection completed (%zu rows, %zu columns, %zu tokens)\n",
+                (size_t)rows, (size_t)width, (size_t)tokens);
         gl->bf16_logged = true;
     }
     return end_projection(gl, true);
+}
+
+bool ds4_opengl_bf16(ds4_opengl *gl, float *out, const uint16_t *weights,
+                     const float *x, uint64_t width, uint64_t rows) {
+    return ds4_opengl_bf16_batch(gl, out, weights, x, width, rows, 1);
 }

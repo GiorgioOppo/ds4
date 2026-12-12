@@ -29,7 +29,9 @@ the CPU reference, first with the cache enabled and then with it disabled.
 It covers split rows and batches, odd block counts and moving the context
 between threads. A small synthetic session compares
 prefill and decode logits through the embedding and output head, skipping
-transformer blocks.
+transformer blocks. Run `make bench-opengl` to measure the median of nine
+warm projections, including input upload and synchronous output readback.
+The BF16 loop and batch cases use the same eight input vectors.
 
 On some ARM64 virtual machines GCC 12 misdetects native CPU features and
 reports a target mismatch for `vdotq_s32`. If the CPU supports Armv8.2-A,
@@ -71,17 +73,42 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b-chat","messages":[{"role":"user","content":"Capital of Italy? One word."}],"temperature":0,"presence_penalty":0,"max_tokens":5}'
 ```
 
-Qwen4 processes the prompt one token at a time. An exact prefix can reuse
-the live session. A changed prefix requires replay, and saving Qwen4 KV
-state to disk is unsupported. In this build `--cpu` permits Qwen4 inspection
-and first-token diagnostics only.
+Qwen4 processes at most 64 prompt tokens per chunk. For each layer the
+BF16 projections share weights across the chunk. The CPU advances each
+recurrent head in token order, attends only to visible keys and groups
+Q4_K rows by selected expert. Only the final prompt token produces logits.
+Decode still processes one token per step. An exact prefix can reuse the
+live session. A changed prefix requires replay. Saving Qwen4 KV state to
+disk is unsupported. The CPU-only option permits Qwen4 inspection and
+first-token diagnostics.
+
+Use `--prefill-chunk 1` to compare against single-token scheduling. The
+option takes precedence over `DS4_QWEN4_PREFILL_CHUNK`. Both are capped at
+64 in this backend. Set `DS4_OPENGL_PROFILE=1` to log the start position,
+token count and completed compute dispatches for each prefill chunk.
+
+For a real GGUF check, run the following after `make opengl`. This compares
+the full logits after a five-token prompt and two forced decode steps, using
+chunk sizes one and three in separate runs.
+
+```sh
+tests/test_opengl_qwen4.sh gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf
+```
+
+External compute adapters that match GLSL source or validate dispatch
+dimensions need updated kernels. BF16 dispatches use `(rows, tokens, 1)`
+with compact F32 inputs `[tokens, width]` and outputs `[tokens, rows]`.
+Q8_0 retains its original layout and 16-token dispatch limit.
+
+For Linux ARM64 on Apple silicon, the experimental [Apple Container bridge](../ds4-metal-bridge/README.md) runs these two projections on Metal.
 
 ## Driver and memory checks
 
 Check the OpenGL version and renderer printed at startup. The runtime tries
 the default EGL display, EGL devices and then the Mesa surfaceless platform.
 It needs no visible window. If the renderer is `llvmpipe`, Mesa runs the
-shader on the CPU. For a headless software check use
+shader on the CPU unless a separate adapter intercepts the dispatch.
+For a headless software check use
 `EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 make test-opengl`.
 
 The runtime caches up to 512 MiB of immutable weight tiles by default and

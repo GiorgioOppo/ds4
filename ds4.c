@@ -62765,6 +62765,13 @@ static int generate_metal_graph_raw_swa(
 }
 #endif
 
+#ifdef DS4_OPENGL
+static uint32_t qwen4_opengl_chunk(uint32_t ctx, uint32_t requested) {
+    uint32_t cap = qwen4_prefill_chunk_resolve(ctx, requested);
+    return cap < DS4_OPENGL_BATCH ? cap : DS4_OPENGL_BATCH;
+}
+#endif
+
 #ifdef DS4_NO_GPU
 ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         ds4_backend backend,
@@ -62784,13 +62791,17 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
          * histories. Each prompt token advances the same state as decode. */
         const uint64_t layers = DS4_N_LAYER;
         m.raw_cap = ctx;
-        m.prefill_cap = 1;
+        m.prefill_cap = qwen4_opengl_chunk(ctx, prefill_chunk);
         m.raw_bytes = (layers * (2 * DS4_N_HEAD_KV * DS4_N_HEAD_DIM + DS4_N_INDEXER_HEAD_DIM)
                        * sizeof(float) + 3 * sizeof(uint32_t)) * ctx;
         m.scratch_bytes = sizeof(float) *
             (layers * (DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM +
                        (DS4_N_LIN_CONV - 1) * DS4_N_LIN_CONV_DIM) +
              (DS4_N_PLE_CONV - 1) * DS4_N_PLE_NGRAM * DS4_N_HC * DS4_N_EMBD + 2 * DS4_N_VOCAB);
+        /* Residual, mixed input/output and the largest per-layer temporaries. */
+        const uint64_t hc = DS4_N_HC * DS4_N_EMBD, k = DS4_N_EXPERT_USED;
+        m.scratch_bytes += sizeof(float) * m.prefill_cap *
+            (hc + 2 * DS4_N_EMBD + DS4_N_HC + 2 * hc + k * (DS4_N_EMBD + 2 * DS4_N_FF_EXP));
         m.total_bytes = m.raw_bytes + m.scratch_bytes;
         return m;
     }
@@ -70476,9 +70487,9 @@ int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *prompt) {
 }
 
 /* ------------------------------------------------------------------------
- * Qwen host reference: f32, one token at a time. CPU diagnostics serve as
- * the parity oracle for the GPU graphs. OpenGL sessions share this schedule
- * and dispatch large BF16 projections to a compute shader.
+ * The Qwen host reference runs CPU diagnostics one token at a time. OpenGL
+ * sessions share the reference math, batching large BF16 projections across
+ * prompt tokens while updating recurrent state in causal order.
  * Weight layouts follow the llama.cpp qwen4exp GGUF: GDN
  * value heads are tiled (v-head j pairs with k-head j % n_k_heads), norm
  * gammas except ssm_norm are folded to 1+w, ssm_a holds -exp(A_log).
@@ -70655,6 +70666,18 @@ static void qwen4_ref_matvec(const ds4_model *m, const ds4_tensor *w, const floa
     qwen4_ref_matvec_rows(m, w, 0, w->ndim >= 2 ? w->dim[1] : 1u, x, out);
 }
 
+/* Dense matrices share one weight tile across a prompt chunk. If GL fails
+ * partway through, recompute all rows, including the completed tiles. */
+static void qwen4_ref_matmul(const ds4_model *m, const ds4_tensor *w,
+                             const float *x, float *out, uint32_t nt) {
+    const uint64_t n = w->dim[0], rows = w->ndim >= 2 ? w->dim[1] : 1u;
+#ifdef DS4_OPENGL
+    if (nt > 1 && m->opengl && w->type == DS4_TENSOR_BF16 && n * rows >= 65536 &&
+        ds4_opengl_bf16_batch(m->opengl, out, tensor_data(m, w), x, n, rows, nt)) return;
+#endif
+    for (uint32_t t = 0; t < nt; t++) qwen4_ref_matvec(m, w, x + t * n, out + t * rows);
+}
+
 static const float *qwen4_ref_f32(const ds4_model *m, const ds4_tensor *t) {
     if (t->type != DS4_TENSOR_F32) ds4_die("qwen4 reference: expected an F32 tensor");
     return (const float *)tensor_data(m, t);
@@ -70740,37 +70763,45 @@ static void qwen4_ref_state_free(qwen4_ref_state *st) {
 static void qwen4_ref_hc_mix(
         const ds4_model *m, const float *R,
         const ds4_tensor *norm, const ds4_tensor *down, const ds4_tensor *up, const ds4_tensor *inject,
-        float *mixed, float *inj) {
+        float *mixed, float *inj, uint32_t nt) {
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, rank = DS4_N_HC_LOWRANK;
     const uint32_t hc_dim = E * hc;
-    float *xn = xmalloc(hc_dim * sizeof(float));
-    float *lo = xmalloc(rank * sizeof(float));
-    float *gate = xmalloc(hc_dim * sizeof(float));
-    qwen4_ref_grouped_rms(xn, R, qwen4_ref_f32(m, norm), hc, E, DS4_RMS_EPS);
-    qwen4_ref_matvec(m, down, xn, lo);
-    for (uint32_t r = 0; r < rank; r++) lo[r] = silu(lo[r] / (float)hc);
-    qwen4_ref_matvec(m, up, lo, gate);
-    for (uint32_t d = 0; d < E; d++) {
-        double acc = 0.0;
-        for (uint32_t s = 0; s < hc; s++) {
-            const uint32_t j = s * E + d;
-            acc += (double)sigmoid_stable(gate[j]) * xn[j];
+    if (!nt) return;
+    float *xn = xmalloc(nt * hc_dim * sizeof(float));
+    float *lo = xmalloc(nt * rank * sizeof(float));
+    float *gate = xmalloc(nt * hc_dim * sizeof(float));
+    for (uint32_t t = 0; t < nt; t++)
+        qwen4_ref_grouped_rms(xn + t * hc_dim, R + t * hc_dim,
+                              qwen4_ref_f32(m, norm), hc, E, DS4_RMS_EPS);
+    qwen4_ref_matmul(m, down, xn, lo, nt);
+    for (uint32_t r = 0; r < nt * rank; r++) lo[r] = silu(lo[r] / (float)hc);
+    qwen4_ref_matmul(m, up, lo, gate, nt);
+    for (uint32_t t = 0; t < nt; t++) {
+        for (uint32_t d = 0; d < E; d++) {
+            double acc = 0.0;
+            for (uint32_t s = 0; s < hc; s++) {
+                const uint32_t j = t * hc_dim + s * E + d;
+                acc += (double)sigmoid_stable(gate[j]) * xn[j];
+            }
+            mixed[t * E + d] = (float)(acc / hc);
         }
-        mixed[d] = (float)(acc / hc);
     }
     if (inject && inj) {
-        qwen4_ref_matvec(m, inject, xn, inj);
-        for (uint32_t s = 0; s < hc; s++) inj[s] = 2.0f * sigmoid_stable(inj[s] / (float)hc);
+        qwen4_ref_matmul(m, inject, xn, inj, nt);
+        for (uint32_t s = 0; s < nt * hc; s++) inj[s] = 2.0f * sigmoid_stable(inj[s] / (float)hc);
     }
     free(gate);
     free(lo);
     free(xn);
 }
 
-static void qwen4_ref_hc_combine(float *R, const float *out, const float *inj) {
-    for (uint32_t s = 0; s < DS4_N_HC; s++) {
-        float *dst = R + (uint64_t)s * DS4_N_EMBD;
-        for (uint32_t d = 0; d < DS4_N_EMBD; d++) dst[d] += inj[s] * out[d];
+static void qwen4_ref_hc_combine(float *R, const float *out, const float *inj, uint32_t nt) {
+    for (uint32_t t = 0; t < nt; t++) {
+        for (uint32_t s = 0; s < DS4_N_HC; s++) {
+            const uint32_t i = t * DS4_N_HC + s;
+            float *dst = R + (uint64_t)i * DS4_N_EMBD;
+            for (uint32_t d = 0; d < DS4_N_EMBD; d++) dst[d] += inj[i] * out[t * DS4_N_EMBD + d];
+        }
     }
 }
 
@@ -70799,38 +70830,25 @@ static void qwen4_ple_step(int token, int *prev, uint32_t *rows) {
 }
 
 static void qwen4_ref_ple(const ds4_model *m, const ds4_layer_weights *l,
-                          qwen4_ref_state *st, int token, float *R) {
+                          qwen4_ref_state *st, const int *tokens, float *residual, uint32_t nt) {
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
     const uint32_t n_heads = DS4_N_PLE_HEADS;
     const uint32_t hist_rows = (DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM;
-    uint32_t rows[DS4_MAX_PLE_HEADS];
-    qwen4_ple_step(token, st->ple_prev, rows);
-
-    float *emb = xmalloc(E * sizeof(float));
-    if (!qwen4_ngram_read(m, rows, n_heads, emb))
+    uint32_t *rows = xmalloc(nt * n_heads * sizeof(*rows));
+    for (uint32_t t = 0; t < nt; t++) qwen4_ple_step(tokens[t], st->ple_prev, rows + t * n_heads);
+    float *emb = xmalloc(nt * E * sizeof(float));
+    if (!qwen4_ngram_read(m, rows, nt * n_heads, emb))
         ds4_die_errno("cannot read Qwen n-grams", "GGUF");
+    free(rows);
 
-    float *key = xmalloc(hc_dim * sizeof(float));
+    float *keys = xmalloc(nt * hc_dim * sizeof(float));
+    float *values = xmalloc(nt * E * sizeof(float));
+    qwen4_ref_matmul(m, l->ple_key, emb, keys, nt);
+    qwen4_ref_matmul(m, l->ple_value, emb, values, nt);
     float *keyn = xmalloc(hc_dim * sizeof(float));
     float *query = xmalloc(hc_dim * sizeof(float));
-    float *value = xmalloc(E * sizeof(float));
     float *gated = xmalloc(hc_dim * sizeof(float));
     float *normed = xmalloc(hc_dim * sizeof(float));
-    qwen4_ref_matvec(m, l->ple_key, emb, key);
-    qwen4_ref_grouped_rms(keyn, key, qwen4_ref_f32(m, l->ple_norm_key), hc, E, DS4_RMS_EPS);
-    qwen4_ref_grouped_rms(query, R, qwen4_ref_f32(m, l->ple_norm_query), hc, E, DS4_RMS_EPS);
-    qwen4_ref_matvec(m, l->ple_value, emb, value);
-    for (uint32_t s = 0; s < hc; s++) {
-        double dot = 0.0;
-        for (uint32_t d = 0; d < E; d++) dot += (double)keyn[s * E + d] * query[s * E + d];
-        float g = (float)(dot / sqrt((double)E));
-        const float mag = sqrtf(fmaxf(fabsf(g), 1e-6f));
-        g = sigmoid_stable(g > 0.0f ? mag : (g < 0.0f ? -mag : 0.0f));
-        for (uint32_t d = 0; d < E; d++) gated[s * E + d] = g * value[d];
-    }
-    qwen4_ref_grouped_rms(normed, gated, qwen4_ref_f32(m, l->ple_norm_conv), hc, E, DS4_RMS_EPS);
-
-    /* depthwise conv, kernel K dilated by the n-gram size: tap k reads (K-1-k)*dil back */
     float *cw_f16 = NULL;
     const float *cw;
     if (l->ple_conv->type != DS4_TENSOR_F32) {
@@ -70840,37 +70858,43 @@ static void qwen4_ref_ple(const ds4_model *m, const ds4_layer_weights *l,
     } else {
         cw = qwen4_ref_f32(m, l->ple_conv);
     }
-    for (uint32_t c = 0; c < hc_dim; c++) {
-        double acc = 0.0;
-        for (uint32_t k = 0; k < DS4_N_PLE_CONV; k++) {
-            const uint32_t back = (DS4_N_PLE_CONV - 1u - k) * DS4_N_PLE_NGRAM;
-            const float xk = back == 0 ? normed[c] : st->ple_hist[(uint64_t)(hist_rows - back) * hc_dim + c];
-            acc += (double)cw[(uint64_t)c * DS4_N_PLE_CONV + k] * xk;
+    /* The convolution depends on previous tokens, even inside one batch. */
+    for (uint32_t t = 0; t < nt; t++) {
+        float *R = residual + t * hc_dim;
+        const float *key = keys + t * hc_dim, *value = values + t * E;
+        qwen4_ref_grouped_rms(keyn, key, qwen4_ref_f32(m, l->ple_norm_key), hc, E, DS4_RMS_EPS);
+        qwen4_ref_grouped_rms(query, R, qwen4_ref_f32(m, l->ple_norm_query), hc, E, DS4_RMS_EPS);
+        for (uint32_t s = 0; s < hc; s++) {
+            double dot = 0.0;
+            for (uint32_t d = 0; d < E; d++) dot += (double)keyn[s * E + d] * query[s * E + d];
+            float g = (float)(dot / sqrt((double)E));
+            const float mag = sqrtf(fmaxf(fabsf(g), 1e-6f));
+            g = sigmoid_stable(g > 0.0f ? mag : (g < 0.0f ? -mag : 0.0f));
+            for (uint32_t d = 0; d < E; d++) gated[s * E + d] = g * value[d];
         }
-        R[c] += gated[c] + silu((float)acc);
+        qwen4_ref_grouped_rms(normed, gated, qwen4_ref_f32(m, l->ple_norm_conv), hc, E, DS4_RMS_EPS);
+
+        /* depthwise conv, kernel K dilated by the n-gram size: tap k reads (K-1-k)*dil back */
+        for (uint32_t c = 0; c < hc_dim; c++) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < DS4_N_PLE_CONV; k++) {
+                const uint32_t back = (DS4_N_PLE_CONV - 1u - k) * DS4_N_PLE_NGRAM;
+                const float xk = back == 0 ? normed[c] : st->ple_hist[(uint64_t)(hist_rows - back) * hc_dim + c];
+                acc += (double)cw[(uint64_t)c * DS4_N_PLE_CONV + k] * xk;
+            }
+            R[c] += gated[c] + silu((float)acc);
+        }
+        memmove(st->ple_hist, st->ple_hist + hc_dim, (uint64_t)(hist_rows - 1u) * hc_dim * sizeof(float));
+        memcpy(st->ple_hist + (uint64_t)(hist_rows - 1u) * hc_dim, normed, hc_dim * sizeof(float));
     }
     free(cw_f16);
-    memmove(st->ple_hist, st->ple_hist + hc_dim, (uint64_t)(hist_rows - 1u) * hc_dim * sizeof(float));
-    memcpy(st->ple_hist + (uint64_t)(hist_rows - 1u) * hc_dim, normed, hc_dim * sizeof(float));
-
-    free(normed); free(gated); free(value); free(query); free(keyn); free(key); free(emb);
+    free(normed); free(gated); free(values); free(query); free(keyn); free(keys); free(emb);
 }
 
-static void qwen4_ref_linear(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
-                             qwen4_ref_state *st, const float *x, float *out) {
-    const uint32_t Hk = DS4_N_LIN_K_HEAD, Hv = DS4_N_LIN_V_HEAD, D = DS4_N_LIN_HEAD_DIM, K = DS4_N_LIN_CONV;
-    const uint32_t k_dim = Hk * D, v_dim = Hv * D, conv_dim = 2u * k_dim + v_dim;
-    float *qkv = xmalloc(conv_dim * sizeof(float));
-    float *conv = xmalloc(conv_dim * sizeof(float));
-    float *z = xmalloc(v_dim * sizeof(float));
-    float *b = xmalloc(Hv * sizeof(float));
-    float *a = xmalloc(Hv * sizeof(float));
-    float *o = xmalloc(v_dim * sizeof(float));
-    qwen4_ref_matvec(m, l->lin_qkv, x, qkv);
-    qwen4_ref_matvec(m, l->lin_gate, x, z);
-    qwen4_ref_matvec(m, l->lin_beta, x, b);
-    qwen4_ref_matvec(m, l->lin_alpha, x, a);
-
+static void qwen4_ref_linear_conv(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                                   qwen4_ref_state *st, const float *qkv, float *conv) {
+    const uint32_t Hk = DS4_N_LIN_K_HEAD, D = DS4_N_LIN_HEAD_DIM, K = DS4_N_LIN_CONV;
+    const uint32_t k_dim = Hk * D, conv_dim = DS4_N_LIN_CONV_DIM;
     float *hist = st->lin_hist + (uint64_t)il * (K - 1u) * conv_dim;
     const float *cw = qwen4_ref_f32(m, l->lin_conv);
     for (uint32_t c = 0; c < conv_dim; c++) {
@@ -70881,63 +70905,102 @@ static void qwen4_ref_linear(const ds4_model *m, const ds4_layer_weights *l, uin
     memmove(hist, hist + conv_dim, (uint64_t)(K - 2u) * conv_dim * sizeof(float));
     memcpy(hist + (uint64_t)(K - 2u) * conv_dim, qkv, conv_dim * sizeof(float));
 
-    float *q = conv, *k = conv + k_dim, *v = conv + 2u * k_dim;
+    float *q = conv, *k = conv + k_dim;
     const float qscale = 1.0f / sqrtf((float)D);
     for (uint32_t h = 0; h < Hk; h++) {
         qwen4_ref_l2norm(q + h * D, D);
         qwen4_ref_l2norm(k + h * D, D);
         for (uint32_t i = 0; i < D; i++) q[h * D + i] *= qscale;
     }
-    const float *A = qwen4_ref_f32(m, l->lin_a);
-    const float *dt = qwen4_ref_f32(m, l->lin_dt_bias);
-    const float *nw = qwen4_ref_f32(m, l->lin_norm);
-    for (uint32_t j = 0; j < Hv; j++) {
-        const uint32_t kh = j % Hk;
-        const float g = expf(A[j] * qwen4_ref_softplus(a[j] + dt[j]));
-        const float beta = sigmoid_stable(b[j]);
-        float *S = st->lin_state + ((uint64_t)il * Hv + j) * D * D;   /* [dk][dv] */
-        const float *qj = q + kh * D, *kj = k + kh * D, *vj = v + j * D;
-        float *oj = o + j * D;
-        for (uint32_t dv = 0; dv < D; dv++) {
-            double kv = 0.0;
+}
+
+typedef struct {
+    const float *conv, *z, *a, *b, *A, *dt, *nw;
+    float *state, *o;
+    uint32_t nt;
+} qwen4_ref_linear_ctx;
+
+/* Heads have independent state. Keep one head hot across the entire chunk,
+ * visiting the contiguous value dimension inside each key row. */
+static void qwen4_ref_linear_heads(void *arg, uint64_t start, uint64_t end) {
+    const qwen4_ref_linear_ctx *c = arg;
+    const uint32_t Hk = DS4_N_LIN_K_HEAD, Hv = DS4_N_LIN_V_HEAD, D = DS4_N_LIN_HEAD_DIM;
+    const uint32_t k_dim = Hk * D;
+    if (D > DS4_MAX_KDA_HEAD_DIM) ds4_die("Qwen3.8 reference: linear head dim exceeds 128");
+    for (uint32_t j = start; j < end; j++) {
+        float *S = c->state + j * D * D;
+        for (uint32_t t = 0; t < c->nt; t++) {
+            const uint32_t h = t * Hv + j;
+            const float g = expf(c->A[j] * qwen4_ref_softplus(c->a[h] + c->dt[j]));
+            const float beta = sigmoid_stable(c->b[h]);
+            const float *conv = c->conv + t * DS4_N_LIN_CONV_DIM;
+            const float *q = conv + (j % Hk) * D, *k = q + k_dim, *v = conv + 2 * k_dim + j * D;
+            float *o = c->o + h * D;
+            double kv[DS4_MAX_KDA_HEAD_DIM] = {0}, acc[DS4_MAX_KDA_HEAD_DIM] = {0};
+            float tmp[DS4_MAX_KDA_HEAD_DIM];
             for (uint32_t dk = 0; dk < D; dk++) {
-                S[dk * D + dv] *= g;
-                kv += (double)S[dk * D + dv] * kj[dk];
+                float *row = S + dk * D;
+                for (uint32_t dv = 0; dv < D; dv++) {
+                    row[dv] *= g;
+                    kv[dv] += (double)row[dv] * k[dk];
+                }
             }
-            const float delta = (vj[dv] - (float)kv) * beta;
-            double acc = 0.0;
+            for (uint32_t dv = 0; dv < D; dv++) tmp[dv] = (v[dv] - (float)kv[dv]) * beta;
             for (uint32_t dk = 0; dk < D; dk++) {
-                S[dk * D + dv] += kj[dk] * delta;
-                acc += (double)S[dk * D + dv] * qj[dk];
+                float *row = S + dk * D;
+                for (uint32_t dv = 0; dv < D; dv++) {
+                    row[dv] += k[dk] * tmp[dv];
+                    acc[dv] += (double)row[dv] * q[dk];
+                }
             }
-            oj[dv] = (float)acc;
+            for (uint32_t dv = 0; dv < D; dv++) o[dv] = (float)acc[dv];
+            qwen4_ref_rms(tmp, o, c->nw, D, DS4_RMS_EPS);
+            for (uint32_t dv = 0; dv < D; dv++) o[dv] = tmp[dv] * sigmoid_stable(c->z[h * D + dv]);
         }
-        float tmp[DS4_MAX_KDA_HEAD_DIM];
-        if (D > DS4_MAX_KDA_HEAD_DIM) ds4_die("Qwen3.8 reference: linear head dim exceeds 128");
-        qwen4_ref_rms(tmp, oj, nw, D, DS4_RMS_EPS);
-        for (uint32_t dv = 0; dv < D; dv++) oj[dv] = tmp[dv] * sigmoid_stable(z[j * D + dv]);
     }
-    qwen4_ref_matvec(m, l->lin_out, o, out);
+}
+
+static void qwen4_ref_linear(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                             qwen4_ref_state *st, const float *x, float *out, uint32_t nt) {
+    const uint64_t Hv = DS4_N_LIN_V_HEAD, v_dim = Hv * DS4_N_LIN_HEAD_DIM, conv_dim = DS4_N_LIN_CONV_DIM;
+    float *qkv = xmalloc(nt * conv_dim * sizeof(float));
+    float *conv = xmalloc(nt * conv_dim * sizeof(float));
+    float *z = xmalloc(nt * v_dim * sizeof(float));
+    float *b = xmalloc(nt * Hv * sizeof(float));
+    float *a = xmalloc(nt * Hv * sizeof(float));
+    float *o = xmalloc(nt * v_dim * sizeof(float));
+    qwen4_ref_matmul(m, l->lin_qkv, x, qkv, nt);
+    qwen4_ref_matmul(m, l->lin_gate, x, z, nt);
+    qwen4_ref_matmul(m, l->lin_beta, x, b, nt);
+    qwen4_ref_matmul(m, l->lin_alpha, x, a, nt);
+    for (uint32_t t = 0; t < nt; t++)
+        qwen4_ref_linear_conv(m, l, il, st, qkv + t * conv_dim, conv + t * conv_dim);
+    qwen4_ref_linear_ctx ctx = {
+        .conv = conv, .z = z, .a = a, .b = b, .nt = nt, .o = o,
+        .A = qwen4_ref_f32(m, l->lin_a), .dt = qwen4_ref_f32(m, l->lin_dt_bias),
+        .nw = qwen4_ref_f32(m, l->lin_norm),
+        .state = st->lin_state + (uint64_t)il * v_dim * DS4_N_LIN_HEAD_DIM,
+    };
+#ifdef DS4_OPENGL
+    if (m->opengl) ds4_parallel_for_min_rows(Hv, qwen4_ref_linear_heads, &ctx, 2);
+    else
+#endif
+    qwen4_ref_linear_heads(&ctx, 0, Hv);
+    qwen4_ref_matmul(m, l->lin_out, o, out, nt);
     free(o); free(a); free(b); free(z); free(conv); free(qkv);
 }
 
 /* QSA block selection for the query at `pos`: complete blocks of ratio
  * tokens ranked by relu-summed indexer scores, plus the incomplete tail. */
 static uint32_t qwen4_ref_select(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
-                                 qwen4_ref_state *st, const float *x, uint32_t pos, int32_t *sel) {
+                                 qwen4_ref_state *st, float *qi, uint32_t pos, int32_t *sel) {
     const uint32_t ratio = 4u, Di = DS4_N_INDEXER_HEAD_DIM, Hi = DS4_N_INDEXER_HEAD;
     const uint32_t k_blocks = DS4_N_INDEXER_TOP_K / ratio;
-    float *qi = xmalloc((uint64_t)Hi * Di * sizeof(float));
-    float *kraw = st->idx_k + ((uint64_t)il * st->cap + pos) * Di;
-    qwen4_ref_matvec(m, l->indexer_q_proj, x, qi);
-    qwen4_ref_matvec(m, l->indexer_k_proj, x, kraw);
-
     const uint32_t n_vis = pos + 1u;
     const uint32_t n_blocks = n_vis / ratio;
     uint32_t n_sel = 0;
     if (n_blocks <= k_blocks) {
         for (uint32_t t = 0; t < n_vis; t++) sel[n_sel++] = (int32_t)t;
-        free(qi);
         return n_sel;
     }
     const float *gq = qwen4_ref_f32(m, l->indexer_q_norm);
@@ -70983,29 +71046,22 @@ static uint32_t qwen4_ref_select(const ds4_model *m, const ds4_layer_weights *l,
         for (uint32_t t = 0; t < ratio; t++) sel[n_sel++] = (int32_t)(b * ratio + t);
     }
     for (uint32_t t = n_blocks * ratio; t < n_vis; t++) sel[n_sel++] = (int32_t)t;
-    free(taken); free(key); free(pooled); free(score); free(qi);
+    free(taken); free(key); free(pooled); free(score);
     return n_sel;
 }
 
-static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
-                                qwen4_ref_state *st, const float *x, uint32_t pos, float *out) {
+static void qwen4_ref_attention_step(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                                     qwen4_ref_state *st, uint32_t pos, float *qg, float *qi,
+                                     int32_t *sel, float *p, float *o) {
     const uint32_t H = DS4_N_HEAD, Hkv = DS4_N_HEAD_KV, D = DS4_N_HEAD_DIM;
-    const uint32_t q_dim = H * D, kv_dim = Hkv * D;
-    float *qg = xmalloc(2u * q_dim * sizeof(float));
-    float *q = xmalloc(q_dim * sizeof(float));
-    float *gate = xmalloc(q_dim * sizeof(float));
-    float *o = xmalloc(q_dim * sizeof(float));
+    const uint32_t kv_dim = Hkv * D;
     float *kc = st->attn_k + ((uint64_t)il * st->cap + pos) * kv_dim;
-    float *vc = st->attn_v + ((uint64_t)il * st->cap + pos) * kv_dim;
-    qwen4_ref_matvec(m, l->attn_q, x, qg);
-    qwen4_ref_matvec(m, l->attn_k, x, kc);
-    qwen4_ref_matvec(m, l->attn_v, x, vc);
     const float *gqn = qwen4_ref_f32(m, l->attn_q_norm);
     const float *gkn = qwen4_ref_f32(m, l->attn_k_norm);
     for (uint32_t h = 0; h < H; h++) {
-        qwen4_ref_rms(q + h * D, qg + (uint64_t)h * 2u * D, gqn, D, DS4_RMS_EPS);
-        qwen4_ref_rope(q + h * D, DS4_N_ROT, st->pos3 + (uint64_t)pos * 3u);
-        memcpy(gate + h * D, qg + (uint64_t)h * 2u * D + D, D * sizeof(float));
+        float *q = qg + (uint64_t)h * 2u * D;
+        qwen4_ref_rms(q, q, gqn, D, DS4_RMS_EPS);
+        qwen4_ref_rope(q, DS4_N_ROT, st->pos3 + (uint64_t)pos * 3u);
     }
     for (uint32_t h = 0; h < Hkv; h++) {
         float tmp[DS4_MAX_HEAD_DIM];
@@ -71014,17 +71070,16 @@ static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, 
         memcpy(kc + h * D, tmp, D * sizeof(float));
     }
 
-    int32_t *sel = xmalloc((uint64_t)(pos + 1u) * sizeof(int32_t));
-    const uint32_t n_sel = qwen4_ref_select(m, l, il, st, x, pos, sel);
-    float *p = xmalloc(n_sel * sizeof(float));
+    const uint32_t n_sel = qwen4_ref_select(m, l, il, st, qi, pos, sel);
     const float scale = 1.0f / sqrtf((float)D);
     for (uint32_t h = 0; h < H; h++) {
         const uint32_t kvh = h / (H / Hkv);
+        const float *q = qg + (uint64_t)h * 2u * D, *gate = q + D;
         float mx = -FLT_MAX;
         for (uint32_t i = 0; i < n_sel; i++) {
             const float *kt = st->attn_k + ((uint64_t)il * st->cap + (uint32_t)sel[i]) * kv_dim + kvh * D;
             double dot = 0.0;
-            for (uint32_t d = 0; d < D; d++) dot += (double)q[h * D + d] * kt[d];
+            for (uint32_t d = 0; d < D; d++) dot += (double)q[d] * kt[d];
             p[i] = (float)dot * scale;
             if (p[i] > mx) mx = p[i];
         }
@@ -71036,106 +71091,222 @@ static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, 
                 const float *vt = st->attn_v + ((uint64_t)il * st->cap + (uint32_t)sel[i]) * kv_dim + kvh * D;
                 acc += (double)p[i] * vt[d];
             }
-            o[h * D + d] = (float)(acc / sum) * sigmoid_stable(gate[h * D + d]);
+            o[h * D + d] = (float)(acc / sum) * sigmoid_stable(gate[d]);
         }
     }
-    qwen4_ref_matvec(m, l->attn_output, o, out);
-    free(p); free(sel); free(o); free(gate); free(q); free(qg);
 }
 
-static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const float *x, float *out) {
+static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                                qwen4_ref_state *st, const float *x, uint32_t pos, float *out, uint32_t nt) {
+    const uint64_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM, kv_dim = DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const uint64_t Di = DS4_N_INDEXER_HEAD_DIM, iq_dim = DS4_N_INDEXER_HEAD * Di;
+    const uint64_t base = (uint64_t)il * st->cap + pos;
+    bool need_qi = true;
+#ifdef DS4_OPENGL
+    if (m->opengl) need_qi = qwen4_attention_needs_index_query(pos, nt, DS4_N_INDEXER_TOP_K / 4u,
+                                                                ds4_qwen4_layer_is_nextn(il), false);
+#endif
+    float *qg = xmalloc(nt * 2u * q_dim * sizeof(float));
+    float *o = xmalloc(nt * q_dim * sizeof(float));
+    float *qi = need_qi ? xmalloc(nt * iq_dim * sizeof(float)) : NULL;
+    qwen4_ref_matmul(m, l->attn_q, x, qg, nt);
+    qwen4_ref_matmul(m, l->attn_k, x, st->attn_k + base * kv_dim, nt);
+    qwen4_ref_matmul(m, l->attn_v, x, st->attn_v + base * kv_dim, nt);
+    if (qi) qwen4_ref_matmul(m, l->indexer_q_proj, x, qi, nt);
+    qwen4_ref_matmul(m, l->indexer_k_proj, x, st->idx_k + base * Di, nt);
+
+    /* Selection sees only keys through pos+t, at most top-k plus three tail tokens. */
+    const uint64_t limit = DS4_N_INDEXER_TOP_K + 3u;
+    const uint64_t capacity = pos + nt < limit ? pos + nt : limit;
+    int32_t *sel = xmalloc(capacity * sizeof(int32_t));
+    float *p = xmalloc(capacity * sizeof(float));
+    for (uint32_t t = 0; t < nt; t++) {
+        qwen4_ref_attention_step(m, l, il, st, pos + t, qg + t * 2u * q_dim,
+                                  qi ? qi + t * iq_dim : NULL, sel, p, o + t * q_dim);
+    }
+    qwen4_ref_matmul(m, l->attn_output, o, out, nt);
+    free(p); free(sel); free(qi); free(o); free(qg);
+}
+
+typedef struct qwen4_ref_route {
+    const float *x;
+    float *mid, *down;
+    float weight;
+    struct qwen4_ref_route *next;
+} qwen4_ref_route;
+
+typedef struct {
+    const ds4_model *model;
+    const ds4_tensor *w, *up;
+    uint32_t active[DS4_MAX_EXPERT];
+    qwen4_ref_route *first[DS4_MAX_EXPERT];
+} qwen4_ref_expert_ctx;
+
+/* Each worker owns disjoint (expert, row) outputs. Unpack a row just once
+ * for all tokens routed to this expert, including for the down projection. */
+static void qwen4_ref_expert_rows(void *arg, uint64_t start, uint64_t end) {
+    const qwen4_ref_expert_ctx *ctx = arg;
+    const uint64_t n = ctx->w->dim[0], rows = ctx->w->dim[1];
+    float *row = xmalloc(n * sizeof(float));
+    float *up = ctx->up ? xmalloc(n * sizeof(float)) : NULL;
+    for (uint64_t k = start; k < end; k++) {
+        const uint32_t e = ctx->active[k / rows];
+        const uint64_t r = k % rows;
+        qwen4_ref_row(ctx->model, ctx->w, e * rows + r, row);
+        if (up) qwen4_ref_row(ctx->model, ctx->up, e * rows + r, up);
+        for (qwen4_ref_route *p = ctx->first[e]; p; p = p->next) {
+            double a = 0.0, b = 0.0;
+            if (up) {
+                for (uint64_t i = 0; i < n; i++) {
+                    a += (double)row[i] * p->x[i];
+                    b += (double)up[i] * p->x[i];
+                }
+                p->mid[r] = silu((float)a) * (float)b;
+            } else {
+                for (uint64_t i = 0; i < n; i++) a += (double)row[i] * p->mid[i];
+                p->down[r] = (float)a;
+            }
+        }
+    }
+    free(up); free(row);
+}
+
+static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const float *x, float *out,
+                          uint32_t nt) {
     const uint32_t E = DS4_N_EMBD, NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED, F = DS4_N_FF_EXP;
-    float *logits = xmalloc(NE * sizeof(float));
-    double *prob = xmalloc(NE * sizeof(double));
     const uint32_t down_width = (uint32_t)l->ffn_down_exps->dim[0];
-    float *g = xcalloc(down_width, sizeof(float));
-    float *u = xmalloc(F * sizeof(float));
-    float *y = xmalloc(E * sizeof(float));
-    qwen4_ref_matvec(m, l->ffn_gate_inp, x, logits);
-    double mx = -DBL_MAX, sum = 0.0;
-    for (uint32_t e = 0; e < NE; e++) if (logits[e] > mx) mx = logits[e];
-    for (uint32_t e = 0; e < NE; e++) { prob[e] = exp((double)logits[e] - mx); sum += prob[e]; }
-    for (uint32_t e = 0; e < NE; e++) prob[e] /= sum;
-    int sel[DS4_MAX_EXPERT_USED];
-    double wsum = 0.0;
-    for (uint32_t i = 0; i < K; i++) {
-        int best = -1;
-        for (uint32_t e = 0; e < NE; e++) {
-            bool used = false;
-            for (uint32_t j = 0; j < i; j++) used |= sel[j] == (int)e;
-            if (!used && (best < 0 || prob[e] > prob[best])) best = (int)e;
+    const uint64_t pairs = (uint64_t)nt * K;
+    float *logits = xmalloc((uint64_t)nt * NE * sizeof(float));
+    double prob[DS4_MAX_EXPERT];
+    /* Each routed down projection needs its own zero tail for padded Q2_K. */
+    float *g = xcalloc(pairs * down_width, sizeof(float));
+    float *u = xmalloc((uint64_t)nt * F * sizeof(float));
+    float *y = xmalloc(pairs * E * sizeof(float));
+    qwen4_ref_route *routes = xmalloc(pairs * sizeof(*routes));
+    qwen4_ref_expert_ctx ctx = {.model = m, .w = l->ffn_gate_exps, .up = l->ffn_up_exps};
+    uint32_t active = 0;
+    bool grouped = false;
+#ifdef DS4_OPENGL
+    grouped = m->opengl && l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
+              l->ffn_down_exps->type == DS4_TENSOR_Q4_K;
+#endif
+    qwen4_ref_matmul(m, l->ffn_gate_inp, x, logits, nt);
+    for (uint32_t t = 0; t < nt; t++) {
+        const float *logit = logits + (uint64_t)t * NE;
+        double mx = -DBL_MAX, sum = 0.0;
+        for (uint32_t e = 0; e < NE; e++) if (logit[e] > mx) mx = logit[e];
+        for (uint32_t e = 0; e < NE; e++) { prob[e] = exp((double)logit[e] - mx); sum += prob[e]; }
+        for (uint32_t e = 0; e < NE; e++) prob[e] /= sum;
+        int sel[DS4_MAX_EXPERT_USED];
+        double wsum = 0.0;
+        for (uint32_t i = 0; i < K; i++) {
+            int best = -1;
+            for (uint32_t e = 0; e < NE; e++) {
+                bool used = false;
+                for (uint32_t j = 0; j < i; j++) used |= sel[j] == (int)e;
+                if (!used && (best < 0 || prob[e] > prob[best])) best = (int)e;
+            }
+            if (best < 0) ds4_die("Qwen3.8 router selected more experts than available");
+            sel[i] = best;
+            wsum += prob[best];
         }
-        if (best < 0) ds4_die("Qwen3.8 router selected more experts than available");
-        sel[i] = best;
-        wsum += prob[best];
+        for (uint32_t i = 0; i < K; i++) {
+            const uint32_t e = (uint32_t)sel[i];
+            const uint64_t k = (uint64_t)t * K + i;
+            qwen4_ref_route *p = routes + k;
+            p->weight = (float)(prob[e] / wsum);
+            p->x = x + (uint64_t)t * E;
+            p->mid = g + k * down_width;
+            p->down = y + k * E;
+            if (grouped) {
+                if (!ctx.first[e]) ctx.active[active++] = e;
+                p->next = ctx.first[e];
+                ctx.first[e] = p;
+            } else {
+                qwen4_ref_matvec_rows(m, l->ffn_gate_exps, (uint64_t)e * F, F, p->x, p->mid);
+                qwen4_ref_matvec_rows(m, l->ffn_up_exps, (uint64_t)e * F, F, p->x, u);
+                for (uint32_t f = 0; f < F; f++) p->mid[f] = silu(p->mid[f]) * u[f];
+                qwen4_ref_matvec_rows(m, l->ffn_down_exps, (uint64_t)e * E, E, p->mid, p->down);
+            }
+        }
     }
-    for (uint32_t d = 0; d < E; d++) out[d] = 0.0f;
-    for (uint32_t i = 0; i < K; i++) {
-        const uint32_t e = (uint32_t)sel[i];
-        const float wgt = (float)(prob[e] / wsum);
-        qwen4_ref_matvec_rows(m, l->ffn_gate_exps, (uint64_t)e * F, F, x, g);
-        qwen4_ref_matvec_rows(m, l->ffn_up_exps, (uint64_t)e * F, F, x, u);
-        for (uint32_t f = 0; f < F; f++) g[f] = silu(g[f]) * u[f];
-        qwen4_ref_matvec_rows(m, l->ffn_down_exps, (uint64_t)e * E, E, g, y);
-        for (uint32_t d = 0; d < E; d++) out[d] += wgt * y[d];
+    if (grouped) {
+        ds4_parallel_for((uint64_t)active * F, qwen4_ref_expert_rows, &ctx);
+        ctx.w = l->ffn_down_exps;
+        ctx.up = NULL;
+        ds4_parallel_for((uint64_t)active * E, qwen4_ref_expert_rows, &ctx);
     }
-    qwen4_ref_matvec(m, l->ffn_gate_shexp, x, g);
-    qwen4_ref_matvec(m, l->ffn_up_shexp, x, u);
-    for (uint32_t f = 0; f < F; f++) g[f] = silu(g[f]) * u[f];
-    qwen4_ref_matvec(m, l->ffn_down_shexp, g, y);
-    float sg;
-    qwen4_ref_matvec(m, l->ffn_gate_inp_shexp, x, &sg);
-    sg = sigmoid_stable(sg);
-    for (uint32_t d = 0; d < E; d++) out[d] += sg * y[d];
-    free(y); free(u); free(g); free(prob); free(logits);
+    /* Restore router order before the shared expert reuses the workspaces. */
+    memset(out, 0, (uint64_t)nt * E * sizeof(float));
+    for (uint64_t k = 0; k < pairs; k++) {
+        float *dst = out + (k / K) * E;
+        for (uint32_t d = 0; d < E; d++) dst[d] += routes[k].weight * routes[k].down[d];
+    }
+    qwen4_ref_matmul(m, l->ffn_gate_shexp, x, g, nt);
+    qwen4_ref_matmul(m, l->ffn_up_shexp, x, u, nt);
+    for (uint64_t f = 0; f < (uint64_t)nt * F; f++) g[f] = silu(g[f]) * u[f];
+    qwen4_ref_matmul(m, l->ffn_down_shexp, g, y, nt);
+    qwen4_ref_matmul(m, l->ffn_gate_inp_shexp, x, logits, nt);
+    for (uint32_t t = 0; t < nt; t++) {
+        const float sg = sigmoid_stable(logits[t]);
+        const uint64_t base = (uint64_t)t * E;
+        for (uint32_t d = 0; d < E; d++) out[base + d] += sg * y[base + d];
+    }
+    free(routes); free(y); free(u); free(g); free(logits);
 }
 
-/* one trunk-layer step on the wide residual R */
-static void qwen4_ref_layer(const ds4_model *m, const ds4_weights *w, uint32_t il,
-                            qwen4_ref_state *st, int token, uint32_t pos, float *R) {
-    const ds4_layer_weights *l = &w->layer[il];
-    float mixed[DS4_MAX_EMBD], blk[DS4_MAX_EMBD], inj[DS4_MAX_HC];
+static bool ds4_session_cancelled(ds4_session *s);
 
-    if (ds4_qwen4_layer_is_ple(il)) qwen4_ref_ple(m, l, st, token, R);
-    qwen4_ref_hc_mix(m, R, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, mixed, inj);
-    if (ds4_qwen4_layer_is_linear(il)) qwen4_ref_linear(m, l, il, st, mixed, blk);
-    else qwen4_ref_attention(m, l, il, st, mixed, pos, blk);
-    qwen4_ref_hc_combine(R, blk, inj);
-    qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj);
-    qwen4_ref_moe(m, l, mixed, blk);
-    qwen4_ref_hc_combine(R, blk, inj);
-}
-
-static void qwen4_ref_output(const ds4_model *m, const ds4_weights *w, const float *mixed, float *logits) {
-    qwen4_ref_matvec(m, w->output, mixed, logits);
-}
-
-/* Forward `token` at `pos`; R_out (optional) receives the pre-mixer stream,
- * streams (optional) the stream after every trunk layer. */
-static void qwen4_ref_forward_token(const ds4_model *m, const ds4_weights *w, qwen4_ref_state *st,
-                                    int token, uint32_t pos, float *logits, float *R_out, float *streams) {
+/* A layer processes the whole chunk before its successor. Within the layer
+ * PLE, GDN and causal attention still advance in position order. Only the
+ * last token needs the vocabulary projection. Diagnostic stream captures
+ * and the draft verifier use one token at a time. */
+static bool qwen4_ref_forward(const ds4_model *m, const ds4_weights *w, qwen4_ref_state *st,
+                              const int *tokens, uint32_t pos, uint32_t nt, float *logits,
+                              float *R_out, float *streams, ds4_session *session) {
     const uint32_t E = DS4_N_EMBD, hc = DS4_N_HC, hc_dim = E * hc;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
-    float *R = xmalloc(hc_dim * sizeof(float));
-    float *mixed = xmalloc(E * sizeof(float));
+    float *R = xmalloc(nt * hc_dim * sizeof(float));
+    float *mixed = xmalloc(nt * E * sizeof(float));
+    float *blk = xmalloc(nt * E * sizeof(float));
+    float *inj = xmalloc(nt * hc * sizeof(float));
     size_t n_fake = 0;
     const ds4_vision_span *fake = qwen4_fake_spans(&n_fake);
-    const float *img = n_fake ? qwen4_span_row(fake, n_fake, pos) : NULL;
-    if (img) memcpy(R, img, E * sizeof(float));
-    else qwen4_ref_row(m, w->token_embd, (uint64_t)token, R);
-    for (uint32_t s = 1; s < hc; s++) memcpy(R + (uint64_t)s * E, R, E * sizeof(float));
-    qwen4_mrope_pos(fake, n_fake, pos, &st->mrope_delta, st->pos3 + (uint64_t)pos * 3u);
+    for (uint32_t t = 0; t < nt; t++) {
+        float *dst = R + t * hc_dim;
+        const float *img = n_fake ? qwen4_span_row(fake, n_fake, pos + t) : NULL;
+        if (img) memcpy(dst, img, E * sizeof(float));
+        else qwen4_ref_row(m, w->token_embd, (uint64_t)tokens[t], dst);
+        for (uint32_t s = 1; s < hc; s++) memcpy(dst + s * E, dst, E * sizeof(float));
+        qwen4_mrope_pos(fake, n_fake, pos + t, &st->mrope_delta, st->pos3 + (uint64_t)(pos + t) * 3u);
+    }
+    bool ok = true;
     for (uint32_t il = 0; il < n_trunk; il++) {
-        qwen4_ref_layer(m, w, il, st, token, pos, R);
+        if (session && ds4_session_cancelled(session)) { ok = false; break; }
+        const ds4_layer_weights *l = &w->layer[il];
+        if (ds4_qwen4_layer_is_ple(il)) qwen4_ref_ple(m, l, st, tokens, R, nt);
+        qwen4_ref_hc_mix(m, R, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, mixed, inj, nt);
+        if (ds4_qwen4_layer_is_linear(il)) qwen4_ref_linear(m, l, il, st, mixed, blk, nt);
+        else qwen4_ref_attention(m, l, il, st, mixed, pos, blk, nt);
+        qwen4_ref_hc_combine(R, blk, inj, nt);
+        qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj, nt);
+        qwen4_ref_moe(m, l, mixed, blk, nt);
+        qwen4_ref_hc_combine(R, blk, inj, nt);
         if (streams) memcpy(streams + (uint64_t)il * hc_dim, R, hc_dim * sizeof(float));
     }
-    if (R_out) memcpy(R_out, R, hc_dim * sizeof(float));
-    if (logits) {
-        qwen4_ref_hc_mix(m, R, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, mixed, NULL);
-        qwen4_ref_output(m, w, mixed, logits);
+    if (R_out && ok) memcpy(R_out, R, hc_dim * sizeof(float));
+    if (logits && ok) {
+        qwen4_ref_hc_mix(m, R + (nt - 1) * hc_dim, w->output_hc_norm, w->output_hc_down,
+                         w->output_hc_up, NULL, mixed, NULL, 1);
+        qwen4_ref_matvec(m, w->output, mixed, logits);
     }
-    free(mixed);
-    free(R);
+    free(inj); free(blk); free(mixed); free(R);
+    return ok;
+}
+
+static void qwen4_ref_forward_token(const ds4_model *m, const ds4_weights *w, qwen4_ref_state *st,
+                                    int token, uint32_t pos, float *logits, float *R_out, float *streams) {
+    qwen4_ref_forward(m, w, st, &token, pos, 1, logits, R_out, streams, NULL);
 }
 
 /* MTP draft step: pair the pre-mixer stream of position i with the
@@ -71173,16 +71344,16 @@ static void qwen4_ref_mtp(const ds4_model *m, const ds4_weights *w, qwen4_ref_st
         const ds4_vision_span *fake = qwen4_fake_spans(&n_fake);
         qwen4_mrope_pos(fake, n_fake, idx, &st->mrope_delta, st->pos3 + (uint64_t)idx * 3u);
     }
-    qwen4_ref_hc_mix(m, R, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, mixed, inj);
-    qwen4_ref_attention(m, l, il, st, mixed, idx, blk);
-    qwen4_ref_hc_combine(R, blk, inj);
-    qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj);
-    qwen4_ref_moe(m, l, mixed, blk);
-    qwen4_ref_hc_combine(R, blk, inj);
+    qwen4_ref_hc_mix(m, R, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, mixed, inj, 1);
+    qwen4_ref_attention(m, l, il, st, mixed, idx, blk, 1);
+    qwen4_ref_hc_combine(R, blk, inj, 1);
+    qwen4_ref_hc_mix(m, R, l->hc_ffn_norm, l->hc_ffn_down, l->hc_ffn_up, l->hc_ffn_inject, mixed, inj, 1);
+    qwen4_ref_moe(m, l, mixed, blk, 1);
+    qwen4_ref_hc_combine(R, blk, inj, 1);
     if (R_out) memcpy(R_out, R, hc_dim * sizeof(float));
     if (logits) {
-        qwen4_ref_hc_mix(m, R, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL, mixed, NULL);
-        qwen4_ref_output(m, w, mixed, logits);
+        qwen4_ref_hc_mix(m, R, l->nextn_hc_head_norm, l->nextn_hc_head_down, l->nextn_hc_head_up, NULL, mixed, NULL, 1);
+        qwen4_ref_matvec(m, w->output, mixed, logits);
     }
     free(ep); free(R); free(cat); free(hn); free(en); free(e);
 }
@@ -76996,6 +77167,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
                                                      e->prefill_chunk);
 #ifdef DS4_OPENGL
         if (qwen4_gl) {
+            s->prefill_cap = qwen4_opengl_chunk((uint32_t)ctx_size, e->prefill_chunk);
             /* Allocate the recurrent buffers on the first sync. */
             s->qwen4_ref = xcalloc(1, sizeof(*s->qwen4_ref));
         } else
@@ -79587,18 +79759,25 @@ static int qwen4_opengl_sync(ds4_session *s, const ds4_tokens *prompt, char *err
     /* Only the last row produces logits. A partially evaluated prompt
      * cannot be sampled or reused as a valid checkpoint. */
     s->checkpoint_valid = false;
-    for (int i = start; i < prompt->len; i++) {
-        if (ds4_session_cancelled(s)) {
+    const bool profile = getenv("DS4_OPENGL_PROFILE") != NULL;
+    for (int i = start; i < prompt->len; ) {
+        const uint64_t before = ds4_opengl_dispatches(e->model.opengl);
+        uint32_t nt = (uint32_t)(prompt->len - i);
+        if (nt > s->prefill_cap) nt = s->prefill_cap;
+        bool last = i + (int)nt == prompt->len;
+        if (ds4_session_cancelled(s) ||
+            !qwen4_ref_forward(&e->model, &e->weights, s->qwen4_ref, prompt->v + i,
+                               (uint32_t)i, nt, last ? s->logits : NULL, NULL, NULL, s)) {
             ds4_session_invalidate(s);
             snprintf(err, errlen, "interrupted");
             return DS4_SESSION_SYNC_INTERRUPTED;
         }
-        bool last = i + 1 == prompt->len;
-        qwen4_ref_forward_token(&e->model, &e->weights, s->qwen4_ref,
-                                prompt->v[i], (uint32_t)i, last ? s->logits : NULL, NULL, NULL);
-        token_vec_push(&s->checkpoint, prompt->v[i]);
+        if (profile)
+            fprintf(stderr, "ds4: OpenGL prefill start=%d tokens=%u dispatches=%" PRIu64 "\n",
+                    i, nt, ds4_opengl_dispatches(e->model.opengl) - before);
+        for (uint32_t t = 0; t < nt; t++) token_vec_push(&s->checkpoint, prompt->v[i++]);
         s->checkpoint_valid = last;
-        ds4_session_report_progress(s, "prefill_chunk", i + 1, prompt->len);
+        ds4_session_report_progress(s, "prefill_chunk", i, prompt->len);
     }
     return 0;
 }

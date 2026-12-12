@@ -20,10 +20,10 @@ static void fill_weights(uint8_t *weights, size_t bytes) {
 }
 
 /* The tile cache keys immutable weights by address for the context lifetime. */
-enum { groups = 3, rank = 23, rows = groups * rank, tokens = 5, max_width = 7168 };
-static uint8_t projections[2 * rows * (max_width / 32) * 34];
+enum { groups = 3, rank = 23, rows = groups * rank, max_width = 7168 };
+static uint8_t projections[2 * rows * 257 * 34];
 
-static void check_shape(ds4_opengl *gl, unsigned width) {
+static void check_shape(ds4_opengl *gl, unsigned width, unsigned tokens) {
     const unsigned blocks = (width + 31) / 32;
     const unsigned bytes = rows * blocks * 34;
     ds4_model m = {.map = projections, .size = 2 * bytes};
@@ -37,13 +37,15 @@ static void check_shape(ds4_opengl *gl, unsigned width) {
     pair.bytes *= 2;
 
     float *x = xmalloc(tokens * groups * width * sizeof(*x));
-    int8_t xq[tokens * blocks * 32];
-    float scales[tokens * blocks];
+    /* Reuse the batch buffers as grouped decode scratch after the batch tests. */
+    const unsigned capacity = (tokens > groups ? tokens : groups) * blocks;
+    int8_t xq[capacity * 32];
+    float scales[capacity];
     for (unsigned i = 0; i < tokens * groups * width; i++)
         x[i] = ((int)((i * 43) % 251) - 125) / 131.0f;
     quantize_q8_0_activation_batch(x, xq, scales, tokens, width);
     ds4_cpu_decode_scratch scratch = {
-        .q8_cap = tokens * blocks * 32, .q8_xq = xq, .q8_xscale = scales,
+        .q8_cap = sizeof(xq), .q8_xq = xq, .q8_xscale = scales,
     };
 
     /* Compare the unused tail too, catching accidental full-row writes.
@@ -75,26 +77,68 @@ static void check_shape(ds4_opengl *gl, unsigned width) {
 
 /* Use a nonzero row offset and a short final tile in the 32 KiB test build. */
 static void check_qwen4_bf16(ds4_opengl *gl) {
-    enum { width = 2048, first = 3, count = 37, total = first + count };
-    static uint16_t weights[total * width];
-    float x[width], cpu[count + 1] = {0}, gpu[count + 1] = {0};
-    for (int i = 0; i < total * width; i++) {
+    enum { first = 3, count = 37, total = first + count };
+    const unsigned widths[] = {1, 127, 128, 129, 130, 2048, 2049, 4096, max_width};
+    static uint16_t weights[total * max_width];
+    float x[max_width];
+    for (int i = 0; i < total * max_width; i++) {
         float value = ((i * 37) % 509 - 254) / 8192.0f;
         uint32_t bits;
         memcpy(&bits, &value, sizeof(bits));
         weights[i] = (uint16_t)(bits >> 16);
     }
-    for (int i = 0; i < width; i++) x[i] = ((i * 43) % 251 - 125) / 131.0f;
+    for (int i = 0; i < max_width; i++) x[i] = ((i * 43) % 251 - 125) / 131.0f;
     ds4_model m = {.map = (const uint8_t *)weights, .size = sizeof(weights)};
-    ds4_tensor w = {.type = DS4_TENSOR_BF16, .ndim = 2, .dim = {width, total},
-                    .elements = width * total, .bytes = sizeof(weights)};
-    uint64_t before = ds4_opengl_dispatches(gl);
-    qwen4_ref_matvec_rows(&m, &w, first, count, x, cpu);
-    if (ds4_opengl_dispatches(gl) != before) ds4_die("CPU dispatched GL for BF16");
-    m.opengl = gl;
-    qwen4_ref_matvec_rows(&m, &w, first, count, x, gpu);
-    if (ds4_opengl_dispatches(gl) <= before) ds4_die("no GL dispatch for Qwen4 BF16");
-    check_projection("Qwen4 BF16", cpu, gpu, count + 1);
+    for (size_t i = 0; i < sizeof(widths) / sizeof(*widths); i++) {
+        const unsigned width = widths[i];
+        float cpu[count + 1] = {0}, gpu[count + 1] = {0};
+        ds4_tensor w = {.type = DS4_TENSOR_BF16, .ndim = 2, .dim = {width, total},
+                        .elements = width * total, .bytes = width * total * sizeof(*weights)};
+        uint64_t before = ds4_opengl_dispatches(gl);
+        m.opengl = NULL;
+        qwen4_ref_matvec_rows(&m, &w, first, count, x, cpu);
+        if (ds4_opengl_dispatches(gl) != before) ds4_die("CPU dispatched GL for BF16");
+        if (width == 2048) {
+            m.opengl = gl;
+            qwen4_ref_matvec_rows(&m, &w, first, count, x, gpu);
+        } else if (!ds4_opengl_bf16(gl, gpu, weights + first * width, x, width, count)) {
+            ds4_die("BF16 projection failed");
+        }
+        if (ds4_opengl_dispatches(gl) <= before) ds4_die("no GL dispatch for Qwen4 BF16");
+        check_projection("Qwen4 BF16", cpu, gpu, count + 1);
+    }
+
+    /* The 32 KiB test build splits 65 odd-width vectors at 64 and
+     * splits 2048-wide vectors at four, with eight output rows per tile. */
+    const unsigned batch_widths[] = {127, 2048};
+    for (unsigned i = 0; i < 2; i++) {
+        const unsigned width = batch_widths[i], nt = i ? 9 : 65;
+        float *input = xmalloc(nt * width * sizeof(float));
+        float *single = xmalloc(nt * count * sizeof(float));
+        float *gpu = xmalloc(nt * count * sizeof(float));
+        for (unsigned j = 0; j < nt * width; j++) input[j] = x[j % max_width];
+        const uint16_t *w = weights + first * width;
+        for (unsigned t = 0; t < nt; t++)
+            if (!ds4_opengl_bf16(gl, single + t * count, w, input + t * width, width, count))
+                ds4_die("single BF16 projection failed");
+        const uint64_t before = ds4_opengl_dispatches(gl);
+        if (!ds4_opengl_bf16_batch(gl, gpu, w, input, width, count, nt) ||
+            ds4_opengl_dispatches(gl) - before != (i ? 15u : 2u))
+            ds4_die("incorrect BF16 batch tiling");
+        check_projection("batched BF16", single, gpu, nt * count);
+        free(gpu); free(single); free(input);
+    }
+
+    /* Both the product and accumulation need more than F32 precision.
+     * The exact results are 2^30 + 1 - 2^30 and 129 * ((2^24 - 1) - 2^24). */
+    static const uint16_t cancel[2 * 2048] = {
+        [0] = 0x3f80, [1] = 0x3f80, [2047] = 0x3f80,
+        [2048 + 2] = 0x4301, [2048 + 3] = 0xc301,
+    };
+    const float input[2048] = {0x1p30f, 1, 16777215, 16777216, [2047] = -0x1p30f};
+    float result[2];
+    if (!ds4_opengl_bf16(gl, result, cancel, input, 2048, 2) ||
+        result[0] != 1 || result[1] != -129) ds4_die("BF16 lost precision under cancellation");
 }
 
 /* Keep the Flash embedding and output path but skip the transformer blocks. */
@@ -150,8 +194,9 @@ static void check_session(ds4_opengl *gl) {
 }
 
 static void *check_worker(void *arg) {
-    check_shape(arg, 4096);
-    check_shape(arg, max_width);
+    check_shape(arg, 4096, 5);
+    check_shape(arg, max_width, 5);
+    check_shape(arg, 257 * 32, 2);
     return NULL;
 }
 
@@ -160,12 +205,17 @@ int main(void) {
     ds4_opengl *gl = ds4_opengl_open();
     if (!gl) return 1;
     /* Three 34-byte blocks per row, odd row count, partial last block. */
-    check_shape(gl, 95);
+    check_shape(gl, 95, 5);
+    /* Cross a 64-block boundary and the 16-token dispatch limit. */
+    check_shape(gl, 63 * 32, 2);
+    check_shape(gl, 64 * 32, 17);
+    check_shape(gl, 65 * 32, 3);
+    check_shape(gl, 256, 4);
     pthread_t worker;
     if (pthread_create(&worker, NULL, check_worker, gl) || pthread_join(worker, NULL))
         ds4_die("OpenGL worker test failed");
     check_qwen4_bf16(gl);
-    check_shape(gl, 32);
+    check_shape(gl, 32, 1);
     check_session(gl);
     printf("OpenGL Q8_0 and BF16 parity passed (%" PRIu64 " dispatches)\n", ds4_opengl_dispatches(gl));
     ds4_opengl_close(gl);
