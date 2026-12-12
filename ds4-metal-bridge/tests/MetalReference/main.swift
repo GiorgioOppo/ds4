@@ -58,6 +58,20 @@ func runTests() throws {
             }
         }
         try compare("BF16 width=\(width) tokens=\(tokens) padded=\(padded)", y, reference)
+        if tokens >= 4 && width % 4 == 0 {
+            // Both the last token and the last row can be partial tiles.
+            // The prefill reduction order must match a decode dispatch.
+            let tile = try gpu.prepareWeights(bytes(w))
+            for t in [0, 1, tokens - 1] {
+                let input = Array(x[(t * width)..<((t + 1) * width)])
+                let single = try gpu.project(kind: 2, rows: UInt32(rows), tokens: 1,
+                                             params: [UInt32(width), 0, 0, 0],
+                                             weights: tile, inputs: bytes(input), scales: Data())
+                guard y[(t * rows * 4)..<((t + 1) * rows * 4)] == single else {
+                    throw TestFailure("BF16 batch differs from decode at token \(t)")
+                }
+            }
+        }
     }
 
     func q8(blocks: Int, rows: Int, tokens: Int, row0: Int, padded: Bool) throws {
@@ -97,6 +111,8 @@ func runTests() throws {
         try bf16(width: width, padded: true)
     }
     try bf16(width: 65, padded: true, tokens: 3)
+    try bf16(width: 132, padded: false, tokens: 4)
+    try bf16(width: 2048, padded: false, tokens: 45)
     try bf16(width: 2049, padded: false, tokens: 17)
     try bf16(width: 2048, padded: false, tokens: 64)
     for blocks in [1, 3, 7, 63, 64, 65, 128, 224] {
@@ -114,6 +130,12 @@ func runTests() throws {
                                    inputs: bytes([Float(16777214), -16908286, 0, 0, 0, 1e12, 1, -1e12]),
                                    scales: Data())
     try compare("BF16 vector cancellation", residual, [-1 / 64, 1])
+    let rows = [UInt16(0x3f81), 0x3f80, 0x3f80, 0x3f80]
+    let pair = [Float(16777214), -16908286, 0, 0, 0, 1e12, 1, -1e12]
+    let tiled = try gpu.project(kind: 2, rows: 3, tokens: 5, params: [4, 0, 0, 0],
+                                weights: bytes(rows + rows + rows),
+                                inputs: bytes(pair + pair + pair.prefix(4)), scales: Data())
+    try compare("BF16 tile cancellation", tiled, (0..<15).map { $0 / 3 % 2 == 0 ? -1 / 64 : 1 })
 
     func reject(_ kind: UInt32, _ rows: UInt32, _ tokens: UInt32, _ params: [UInt32],
                 _ w: Int = 34, _ x: Int = 32, _ s: Int = 4) throws {

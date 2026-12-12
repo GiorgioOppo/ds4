@@ -1,7 +1,7 @@
 import Foundation
 import Metal
 
-/// Two fixed compute kernels for DwarfStar's OpenGL projection tiles. No guest
+/// Fixed compute kernels for DwarfStar's OpenGL projection tiles. No guest
 /// code is compiled. All input and output buffers use little-endian layout.
 final class MetalCompute {
     private struct Failure: LocalizedError, CustomStringConvertible {
@@ -14,6 +14,8 @@ final class MetalCompute {
     private let queue: MTLCommandQueue
     private let q8: MTLComputePipelineState
     private let bf16: MTLComputePipelineState
+    private let bf16Pair: MTLComputePipelineState
+    private var inputBuffer, outputBuffer: MTLBuffer?
 
     var name: String { device.name }
     // The host serializes dispatches. This is GPU time reported by Metal,
@@ -42,8 +44,10 @@ final class MetalCompute {
         self.queue = queue
         q8 = try pipeline("project_q8")
         bf16 = try pipeline("project_bf16")
-        guard bf16.threadExecutionWidth.nonzeroBitCount == 1 else {
-            throw Failure("BF16 needs a power-of-two SIMD width")
+        bf16Pair = try pipeline("project_bf16_pair")
+        guard bf16.threadExecutionWidth.nonzeroBitCount == 1,
+              bf16.threadExecutionWidth == bf16Pair.threadExecutionWidth else {
+            throw Failure("BF16 kernels need matching power-of-two SIMD widths")
         }
     }
 
@@ -59,6 +63,17 @@ final class MetalCompute {
             else { throw Failure("Cannot upload Metal input buffer") }
             return result
         }
+    }
+
+    // Calls are serialized and the reply copies the valid output prefix
+    // before either buffer can be reused. Neither belongs to the weight cache.
+    private static func scratch(_ device: MTLDevice, _ buffer: inout MTLBuffer?, _ size: Int) throws -> MTLBuffer {
+        if let b = buffer, b.length >= size { return b }
+        guard let b = device.makeBuffer(length: size, options: .storageModeShared) else {
+            throw Failure("Cannot allocate Metal projection buffer")
+        }
+        buffer = b
+        return b
     }
 
     // Immutable tiles stay in a shared Metal buffer for the life of one
@@ -86,6 +101,7 @@ final class MetalCompute {
         guard n > 0 else { throw Failure("Empty projection width") }
         let pipeline: MTLComputePipelineState
         let weightBytes: Int
+        let pair = kind == 2 && n % 4 == 0 && nr >= 2 && nt >= 4
         switch kind {
         case 1:
             let groups = Int(params[1]), rank = Int(params[2]), start = Int(params[3])
@@ -100,7 +116,7 @@ final class MetalCompute {
                   inputs.count == nt * n * 4, scales.isEmpty
             else { throw Failure("Invalid BF16 projection shape") }
             weightBytes = nr * n * 2
-            pipeline = bf16
+            pipeline = pair ? bf16Pair : bf16
         default:
             throw Failure("Unknown Metal projection")
         }
@@ -112,13 +128,15 @@ final class MetalCompute {
         let outputBytes = nr * nt * 4
         return try autoreleasepool {
             let w = weights.buffer
-            let x = try upload(inputs)
+            let x = try Self.scratch(device, &inputBuffer, inputs.count)
+            inputs.copyBytes(to: x.contents().assumingMemoryBound(to: UInt8.self), count: inputs.count)
             let s = scales.isEmpty ? nil : try upload(scales)
-            guard let y = device.makeBuffer(length: outputBytes, options: .storageModeShared),
-                  let commands = queue.makeCommandBuffer(),
+            let y = try Self.scratch(device, &outputBuffer, outputBytes)
+            guard let commands = queue.makeCommandBuffer(),
                   let encoder = commands.makeComputeCommandEncoder()
             else { throw Failure("Cannot allocate Metal projection resources") }
             var args = SIMD4<UInt32>(params[0], params[1], params[2], params[3])
+            if kind == 2 { args.y = rows; args.z = tokens }
             encoder.setComputePipelineState(pipeline)
             encoder.setBuffer(w, offset: 0, index: 0)
             encoder.setBuffer(x, offset: 0, index: 1)
@@ -126,7 +144,8 @@ final class MetalCompute {
             encoder.setBuffer(y, offset: 0, index: 3)
             encoder.setBytes(&args, length: MemoryLayout.size(ofValue: args), index: 4)
             let lanes = kind == 1 ? 64 : pipeline.threadExecutionWidth
-            encoder.dispatchThreadgroups(MTLSize(width: nr, height: nt, depth: 1),
+            let tile = pair ? 2 : 1
+            encoder.dispatchThreadgroups(MTLSize(width: (nr+tile-1)/tile, height: (nt+tile-1)/tile, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: lanes, height: 1, depth: 1))
             encoder.endEncoding()
             commands.commit()
@@ -187,49 +206,83 @@ final class MetalCompute {
         acc.x = s;
     }
 
-    // One SIMD group per (token, row). All tokens use the same weight tile.
-    // Keep both parts of each compensated sum throughout the shuffle tree.
-    kernel void project_bf16(device const ushort *w [[buffer(0)]],
-                             device const float *x [[buffer(1)]],
-                             device float *y [[buffer(3)]],
-                             constant uint4 &args [[buffer(4)]],
-                             uint3 group [[threadgroup_position_in_grid]],
-                             uint3 grid [[threadgroups_per_grid]],
-                             uint lane [[thread_index_in_simdgroup]],
-                             uint lanes [[threads_per_simdgroup]]) {
-        const uint width = args.x, start = group.x * width, xb = group.y * width;
-        float2 sum = float2(0.0f);
-        // Full Qwen rows have aligned strides. Four independent sums hide
-        // the dependency chain in the compensated update.
-        if ((width & 3u) == 0u) {
-            device const ushort4 *wv = reinterpret_cast<device const ushort4 *>(w + start);
-            device const float4 *xv = reinterpret_cast<device const float4 *>(x + xb);
-            float4 hi = 0.0f, lo = 0.0f;
-            for (uint i = lane; i < width / 4u; i += lanes) {
-                float4 a = as_type<float4>(uint4(wv[i]) << 16);
-                float4 b = xv[i], p = a * b, s = hi + p;
-                lo += select((p - s) + hi, (hi - s) + p, fabs(hi) >= fabs(p));
-                lo += fma(a, b, -p);
-                hi = s;
-            }
-            for (uint i = 0; i < 4; ++i) {
-                add_term(sum, hi[i]);
-                sum.y += lo[i];
-            }
-        } else {
-            for (uint i = lane; i < width; i += lanes) {
-                float a = as_type<float>(uint(w[start + i]) << 16);
-                float b = x[xb + i], p = a * b;
-                add_term(sum, p);
-                sum.y += fma(a, b, -p);
-            }
-        }
+    // A SIMD group computes either a single dot product or a 2x2
+    // output tile. The same compensated reduction runs in both cases.
+    inline float reduce_bf16(float2 sum, uint lanes) {
         for (uint step = lanes >> 1; step; step >>= 1) {
             float2 other = simd_shuffle_down(sum, ushort(step));
             add_term(sum, other.x);
             sum.y += other.y;
         }
-        if (lane == 0) y[group.y * grid.x + group.x] = sum.x + sum.y;
+        return sum.x + sum.y;
     }
+
+    template <uint N>
+    kernel void bf16_tile(device const ushort *w [[buffer(0)]],
+                          device const float *x [[buffer(1)]],
+                          device float *y [[buffer(3)]],
+                          constant uint4 &args [[buffer(4)]],
+                          uint3 group [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint lanes [[threads_per_simdgroup]]) {
+        const uint width = args.x, rows = args.y, tokens = args.z;
+        const uint row = group.x * N, token = group.y * N;
+        if (N == 1 && (width & 3u) != 0u) {
+            float2 sum = 0.0f;
+            for (uint i = lane; i < width; i += lanes) {
+                float a = as_type<float>(uint(w[row * width + i]) << 16);
+                float b = x[token * width + i], p = a * b;
+                add_term(sum, p);
+                sum.y += fma(a, b, -p);
+            }
+            float result = reduce_bf16(sum, lanes);
+            if (lane == 0) y[token * rows + row] = result;
+            return;
+        }
+
+        // Aligned Qwen rows. Reuse each weight across two tokens and
+        // each activation across two rows. Clamp loads on the last tile
+        // so all lanes follow the same reduction, then skip extra stores.
+        device const ushort4 *wv = reinterpret_cast<device const ushort4 *>(w);
+        device const float4 *xv = reinterpret_cast<device const float4 *>(x);
+        const uint stride = width / 4u;
+        float4 hi[N][N] = {}, lo[N][N] = {};
+        for (uint i = lane; i < stride; i += lanes) {
+            float4 b[N];
+            #pragma unroll
+            for (uint j = 0; j < N; ++j)
+                b[j] = xv[min(token + j, tokens - 1u) * stride + i];
+            #pragma unroll
+            for (uint k = 0; k < N; ++k) {
+                float4 a = as_type<float4>(uint4(wv[min(row + k, rows - 1u) * stride + i]) << 16);
+                #pragma unroll
+                for (uint j = 0; j < N; ++j) {
+                    float4 h = hi[k][j], p = a * b[j], s = h + p;
+                    lo[k][j] += select((p - s) + h, (h - s) + p, fabs(h) >= fabs(p));
+                    lo[k][j] += fma(a, b[j], -p);
+                    hi[k][j] = s;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint k = 0; k < N; ++k) {
+            #pragma unroll
+            for (uint j = 0; j < N; ++j) {
+                float2 sum = 0.0f;
+                for (uint i = 0; i < 4; ++i) {
+                    add_term(sum, hi[k][j][i]);
+                    sum.y += lo[k][j][i];
+                }
+                float result = reduce_bf16(sum, lanes);
+                if (lane == 0 && row + k < rows && token + j < tokens)
+                    y[(token+j) * rows + row+k] = result;
+            }
+        }
+    }
+
+    template [[host_name("project_bf16")]] kernel void bf16_tile<1>(
+        device const ushort *, device const float *, device float *, constant uint4 &, uint3, uint, uint);
+    template [[host_name("project_bf16_pair")]] kernel void bf16_tile<2>(
+        device const ushort *, device const float *, device float *, constant uint4 &, uint3, uint, uint);
     """
 }

@@ -26,4 +26,17 @@ bool ds4_opengl_bf16_batch(ds4_opengl *gl, float *out, const uint16_t *weights,
 bool ds4_opengl_bf16(ds4_opengl *gl, float *out, const uint16_t *weights,
                      const float *x, uint64_t width, uint64_t rows);
 
+/* Token-major top-k routes, in descending router order. Only the combined
+ * expert output is read back. If a layer cannot stay resident return false. */
+typedef struct {
+    uint32_t expert;
+    float weight;
+} ds4_opengl_route;
+bool ds4_opengl_q4_moe(ds4_opengl *gl, float *out, const float *x,
+                       const uint8_t *gate, const uint8_t *up, const uint8_t *down,
+                       const ds4_opengl_route *routes, uint32_t tokens, uint32_t used,
+                       uint32_t experts, uint32_t width, uint32_t hidden);
+
+#include "ds4_opengl_state.h"
+
 #endif

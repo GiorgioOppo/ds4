@@ -222,10 +222,10 @@ static void receive_output(Session *s, GLuint id, uint32_t bytes) {
     check_gl("writing result");
 }
 
-void APIENTRY glDispatchCompute(GLuint rows, GLuint tokens, GLuint depth) {
+void APIENTRY glDispatchCompute(GLuint rows, GLuint groups_y, GLuint depth) {
     EGLContext ctx = eglGetCurrentContext();
     if (ctx == EGL_NO_CONTEXT) fail("dispatch without EGL context");
-    if (!rows || rows > 65535 || !tokens || tokens > 64 || depth != 1)
+    if (!rows || rows > 65535 || !groups_y || groups_y > 16 || depth != 1)
         fail("unexpected workgroup dimensions");
     GLint program = 0, previous = 0;
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
@@ -233,21 +233,27 @@ void APIENTRY glDispatchCompute(GLuint rows, GLuint tokens, GLuint depth) {
     if (!program) fail("dispatch without active program");
     GLuint kind = shader_kind((GLuint)program);
     GLuint u[4] = {0};
-    for (GLint i = 0; i < (kind == Q8 ? 4 : 1); ++i)
+    for (GLint i = 0; i < (kind == Q8 ? 4 : 2); ++i)
         glGetUniformuiv((GLuint)program, i, &u[i]);
     check_gl("reading uniforms");
 
+    GLuint tokens = groups_y;
     uint64_t weights, inputs, scales = 0;
     if (kind == Q8) {
         uint64_t blocks = u[0], groups = u[1], rank = u[2], row0 = u[3];
-        if (tokens > 16 || !blocks || !groups || !rank || blocks * groups > MAX_TILE / 32 ||
+        if (!blocks || !groups || !rank || blocks * groups > MAX_TILE / 32 ||
             rank * groups > UINT32_MAX || row0 + rows > groups * rank)
             fail("invalid Q8 uniforms");
         weights = 34 * blocks * rows;
         inputs = 32 * blocks * groups * tokens;
         scales = 4 * blocks * groups * tokens;
     } else {
-        if (!u[0]) fail("invalid BF16 dimensions");
+        /* GLSL covers up to four tokens per group. The Metal wire format
+         * carries logical dimensions and leaves params[1..3] reserved. */
+        tokens = u[1];
+        u[1] = 0;
+        if (!u[0] || !tokens || tokens > 64 || groups_y != (tokens + 3u) / 4u)
+            fail("invalid BF16 dimensions");
         weights = 2ull * u[0] * rows;
         inputs = 4ull * u[0] * tokens;
     }

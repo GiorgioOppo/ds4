@@ -49,6 +49,9 @@
 #include "ds4.h"
 #ifdef DS4_OPENGL
 #include "ds4_opengl.h"
+#ifdef DS4_METAL_GRAPH
+#include "graph-client.h"
+#endif
 #endif
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
@@ -2539,6 +2542,9 @@ typedef struct ds4_model {
     int fd;
 #ifdef DS4_OPENGL
     ds4_opengl *opengl;
+#ifdef DS4_METAL_GRAPH
+    char *graph_socket;
+#endif
 #endif
     const uint8_t *map;
     uint64_t size;       /* Addressable weights, excluding disk-only n-grams. */
@@ -2784,6 +2790,9 @@ static void model_close(ds4_model *m) {
     if (!m) return;
 #ifdef DS4_OPENGL
     ds4_opengl_close(m->opengl);
+#ifdef DS4_METAL_GRAPH
+    free(m->graph_socket);
+#endif
 #endif
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->ngram_memory);
@@ -62787,6 +62796,13 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         return qwen4_graph_memory_estimate(ctx, prefill_chunk);
 #ifdef DS4_OPENGL
     if (backend == DS4_BACKEND_OPENGL && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+#ifdef DS4_METAL_GRAPH
+        if (getenv("DS4_METAL_GRAPH_SOCKET")) {
+            m.prefill_cap = qwen4_prefill_chunk_resolve(ctx, prefill_chunk);
+            m.total_bytes = m.scratch_bytes = 2u * DS4_N_VOCAB * sizeof(float);
+            return m;
+        }
+#endif
         /* Match qwen4_ref_state_init, including the recurrent and convolution
          * histories. Each prompt token advances the same state as decode. */
         const uint64_t layers = DS4_N_LAYER;
@@ -63308,7 +63324,11 @@ const char *ds4_backend_name(ds4_backend backend) {
         return "cuda";
 #endif
     case DS4_BACKEND_CPU:   return "cpu";
-    case DS4_BACKEND_OPENGL: return "opengl";
+    case DS4_BACKEND_OPENGL:
+#ifdef DS4_METAL_GRAPH
+        if (getenv("DS4_METAL_GRAPH_SOCKET")) return "metal-graph";
+#endif
+        return "opengl";
     }
     return "unknown";
 }
@@ -70720,6 +70740,9 @@ static float qwen4_ref_softplus(float x) {
 
 typedef struct qwen4_ref_state {
     uint32_t cap;
+#ifdef DS4_METAL_GRAPH
+    int graph_fd;
+#endif
     float *lin_state;   /* [layer][Hv][Dk][Dv] */
     float *lin_hist;    /* [layer][K-1][conv_dim], oldest first, raw qkv */
     float *ple_hist;    /* [(Kp-1)*ngram][hc_dim], oldest first, normed */
@@ -70920,6 +70943,13 @@ typedef struct {
     uint32_t nt;
 } qwen4_ref_linear_ctx;
 
+static void qwen4_ref_linear_gate(const qwen4_ref_linear_ctx *c, uint32_t h) {
+    const uint32_t D = DS4_N_LIN_HEAD_DIM;
+    float *o = c->o + h * D;
+    qwen4_ref_rms(o, o, c->nw, D, DS4_RMS_EPS);
+    for (uint32_t dv = 0; dv < D; dv++) o[dv] *= sigmoid_stable(c->z[h * D + dv]);
+}
+
 /* Heads have independent state. Keep one head hot across the entire chunk,
  * visiting the contiguous value dimension inside each key row. */
 static void qwen4_ref_linear_heads(void *arg, uint64_t start, uint64_t end) {
@@ -70954,11 +70984,28 @@ static void qwen4_ref_linear_heads(void *arg, uint64_t start, uint64_t end) {
                 }
             }
             for (uint32_t dv = 0; dv < D; dv++) o[dv] = (float)acc[dv];
-            qwen4_ref_rms(tmp, o, c->nw, D, DS4_RMS_EPS);
-            for (uint32_t dv = 0; dv < D; dv++) o[dv] = tmp[dv] * sigmoid_stable(c->z[h * D + dv]);
+            qwen4_ref_linear_gate(c, h);
         }
     }
 }
+
+#ifdef DS4_OPENGL
+/* The convolution has consumed raw QKV. Reuse that workspace for the two
+ * head scalars, preserving the host evaluation of softplus and sigmoid. */
+static bool qwen4_opengl_linear_heads(ds4_opengl *gl, qwen4_ref_linear_ctx *c, float *gb) {
+    const uint32_t Hv = DS4_N_LIN_V_HEAD, D = DS4_N_LIN_HEAD_DIM;
+    if (D != 128) return false;
+    for (uint32_t h = 0; h < c->nt * Hv; h++) {
+        const uint32_t j = h % Hv;
+        gb[h * 2] = expf(c->A[j] * qwen4_ref_softplus(c->a[h] + c->dt[j]));
+        gb[h * 2 + 1] = sigmoid_stable(c->b[h]);
+    }
+    if (!ds4_opengl_gdn(gl, c->o, c->state, c->conv, gb, DS4_N_LIN_K_HEAD, Hv, D, c->nt))
+        return false;
+    for (uint32_t h = 0; h < c->nt * Hv; h++) qwen4_ref_linear_gate(c, h);
+    return true;
+}
+#endif
 
 static void qwen4_ref_linear(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                              qwen4_ref_state *st, const float *x, float *out, uint32_t nt) {
@@ -70982,8 +71029,10 @@ static void qwen4_ref_linear(const ds4_model *m, const ds4_layer_weights *l, uin
         .state = st->lin_state + (uint64_t)il * v_dim * DS4_N_LIN_HEAD_DIM,
     };
 #ifdef DS4_OPENGL
-    if (m->opengl) ds4_parallel_for_min_rows(Hv, qwen4_ref_linear_heads, &ctx, 2);
-    else
+    if (m->opengl) {
+        if (!qwen4_opengl_linear_heads(m->opengl, &ctx, qkv))
+            ds4_parallel_for_min_rows(Hv, qwen4_ref_linear_heads, &ctx, 2);
+    } else
 #endif
     qwen4_ref_linear_heads(&ctx, 0, Hv);
     qwen4_ref_matmul(m, l->lin_out, o, out, nt);
@@ -71050,9 +71099,8 @@ static uint32_t qwen4_ref_select(const ds4_model *m, const ds4_layer_weights *l,
     return n_sel;
 }
 
-static void qwen4_ref_attention_step(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
-                                     qwen4_ref_state *st, uint32_t pos, float *qg, float *qi,
-                                     int32_t *sel, float *p, float *o) {
+static void qwen4_ref_attention_prepare(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                                        qwen4_ref_state *st, uint32_t pos, float *qg) {
     const uint32_t H = DS4_N_HEAD, Hkv = DS4_N_HEAD_KV, D = DS4_N_HEAD_DIM;
     const uint32_t kv_dim = Hkv * D;
     float *kc = st->attn_k + ((uint64_t)il * st->cap + pos) * kv_dim;
@@ -71069,7 +71117,13 @@ static void qwen4_ref_attention_step(const ds4_model *m, const ds4_layer_weights
         qwen4_ref_rope(tmp, DS4_N_ROT, st->pos3 + (uint64_t)pos * 3u);
         memcpy(kc + h * D, tmp, D * sizeof(float));
     }
+}
 
+static void qwen4_ref_attention_step(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
+                                     qwen4_ref_state *st, uint32_t pos, float *qg, float *qi,
+                                     int32_t *sel, float *p, float *o) {
+    const uint32_t H = DS4_N_HEAD, Hkv = DS4_N_HEAD_KV, D = DS4_N_HEAD_DIM;
+    const uint32_t kv_dim = Hkv * D;
     const uint32_t n_sel = qwen4_ref_select(m, l, il, st, qi, pos, sel);
     const float scale = 1.0f / sqrtf((float)D);
     for (uint32_t h = 0; h < H; h++) {
@@ -71096,6 +71150,23 @@ static void qwen4_ref_attention_step(const ds4_model *m, const ds4_layer_weights
     }
 }
 
+#ifdef DS4_OPENGL
+/* A chunk may straddle the first sparse query. Leave the suffix to the
+ * indexer so the dense kernel cannot attend to a discarded block. */
+static uint32_t qwen4_opengl_dense_attention(ds4_opengl *gl, qwen4_ref_state *st, uint32_t il,
+                                             uint32_t pos, uint32_t nt, const float *qg, float *o) {
+    const uint32_t dense = qwen4_attention_dense_rows(pos, nt, DS4_N_INDEXER_TOP_K / 4u);
+    const uint32_t H = DS4_N_HEAD, Hkv = DS4_N_HEAD_KV, D = DS4_N_HEAD_DIM;
+    const uint64_t layer = (uint64_t)il * st->cap * Hkv * D;
+    if (!dense || !ds4_opengl_attention(gl, o, qg, st->attn_k + layer, st->attn_v + layer,
+                                        H, Hkv, D, pos, dense)) return 0;
+    for (uint32_t h = 0; h < dense * H; h++)
+        for (uint32_t d = 0; d < D; d++)
+            o[h * D + d] *= sigmoid_stable(qg[(2u * h + 1u) * D + d]);
+    return dense;
+}
+#endif
+
 static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, uint32_t il,
                                 qwen4_ref_state *st, const float *x, uint32_t pos, float *out, uint32_t nt) {
     const uint64_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM, kv_dim = DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
@@ -71115,12 +71186,19 @@ static void qwen4_ref_attention(const ds4_model *m, const ds4_layer_weights *l, 
     if (qi) qwen4_ref_matmul(m, l->indexer_q_proj, x, qi, nt);
     qwen4_ref_matmul(m, l->indexer_k_proj, x, st->idx_k + base * Di, nt);
 
-    /* Selection sees only keys through pos+t, at most top-k plus three tail tokens. */
+    /* Normalize and rotate exactly once, including if GPU execution fails.
+     * Dense and sparse attention each see keys only through position pos+t. */
+    for (uint32_t t = 0; t < nt; t++)
+        qwen4_ref_attention_prepare(m, l, il, st, pos + t, qg + t * 2u * q_dim);
+    uint32_t done = 0;
+#ifdef DS4_OPENGL
+    if (m->opengl) done = qwen4_opengl_dense_attention(m->opengl, st, il, pos, nt, qg, o);
+#endif
     const uint64_t limit = DS4_N_INDEXER_TOP_K + 3u;
     const uint64_t capacity = pos + nt < limit ? pos + nt : limit;
-    int32_t *sel = xmalloc(capacity * sizeof(int32_t));
-    float *p = xmalloc(capacity * sizeof(float));
-    for (uint32_t t = 0; t < nt; t++) {
+    int32_t *sel = done < nt ? xmalloc(capacity * sizeof(int32_t)) : NULL;
+    float *p = done < nt ? xmalloc(capacity * sizeof(float)) : NULL;
+    for (uint32_t t = done; t < nt; t++) {
         qwen4_ref_attention_step(m, l, il, st, pos + t, qg + t * 2u * q_dim,
                                   qi ? qi + t * iq_dim : NULL, sel, p, o + t * q_dim);
     }
@@ -71187,8 +71265,9 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
     uint32_t active = 0;
     bool grouped = false;
 #ifdef DS4_OPENGL
-    grouped = m->opengl && l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
-              l->ffn_down_exps->type == DS4_TENSOR_Q4_K;
+    ds4_opengl_route selected[DS4_OPENGL_BATCH * DS4_MAX_EXPERT_USED];
+    grouped = m->opengl && nt <= DS4_OPENGL_BATCH && l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
+              l->ffn_up_exps->type == DS4_TENSOR_Q4_K && l->ffn_down_exps->type == DS4_TENSOR_Q4_K;
 #endif
     qwen4_ref_matmul(m, l->ffn_gate_inp, x, logits, nt);
     for (uint32_t t = 0; t < nt; t++) {
@@ -71219,6 +71298,9 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
             p->mid = g + k * down_width;
             p->down = y + k * E;
             if (grouped) {
+#ifdef DS4_OPENGL
+                selected[k] = (ds4_opengl_route){e, p->weight};
+#endif
                 if (!ctx.first[e]) ctx.active[active++] = e;
                 p->next = ctx.first[e];
                 ctx.first[e] = p;
@@ -71230,17 +71312,26 @@ static void qwen4_ref_moe(const ds4_model *m, const ds4_layer_weights *l, const 
             }
         }
     }
-    if (grouped) {
-        ds4_parallel_for((uint64_t)active * F, qwen4_ref_expert_rows, &ctx);
-        ctx.w = l->ffn_down_exps;
-        ctx.up = NULL;
-        ds4_parallel_for((uint64_t)active * E, qwen4_ref_expert_rows, &ctx);
-    }
-    /* Restore router order before the shared expert reuses the workspaces. */
-    memset(out, 0, (uint64_t)nt * E * sizeof(float));
-    for (uint64_t k = 0; k < pairs; k++) {
-        float *dst = out + (k / K) * E;
-        for (uint32_t d = 0; d < E; d++) dst[d] += routes[k].weight * routes[k].down[d];
+    bool reduced = false;
+#ifdef DS4_OPENGL
+    if (grouped && down_width == F)
+        reduced = ds4_opengl_q4_moe(m->opengl, out, x, tensor_data(m, l->ffn_gate_exps),
+                                     tensor_data(m, l->ffn_up_exps), tensor_data(m, l->ffn_down_exps),
+                                     selected, nt, K, NE, E, F);
+#endif
+    if (!reduced) {
+        if (grouped) {
+            ds4_parallel_for((uint64_t)active * F, qwen4_ref_expert_rows, &ctx);
+            ctx.w = l->ffn_down_exps;
+            ctx.up = NULL;
+            ds4_parallel_for((uint64_t)active * E, qwen4_ref_expert_rows, &ctx);
+        }
+        /* Restore router order before the shared expert reuses the workspaces. */
+        memset(out, 0, (uint64_t)nt * E * sizeof(float));
+        for (uint64_t k = 0; k < pairs; k++) {
+            float *dst = out + (k / K) * E;
+            for (uint32_t d = 0; d < E; d++) dst[d] += routes[k].weight * routes[k].down[d];
+        }
     }
     qwen4_ref_matmul(m, l->ffn_gate_shexp, x, g, nt);
     qwen4_ref_matmul(m, l->ffn_up_shexp, x, u, nt);
@@ -75965,11 +76056,24 @@ static int ds4_engine_open_internal(ds4_engine **out,
 
 #ifdef DS4_OPENGL
     if (e->backend == DS4_BACKEND_OPENGL && !opt->inspect_only) {
-        e->model.opengl = ds4_opengl_open();
-        if (!e->model.opengl) {
-            ds4_engine_close(e);
-            *out = NULL;
-            return 1;
+#ifdef DS4_METAL_GRAPH
+        const char *path = getenv("DS4_METAL_GRAPH_SOCKET");
+        if (path) {
+            if (DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B || !(e->model.graph_socket = strdup(path))) {
+                fprintf(stderr, "ds4: graph bridge requires Qwen4-35B-A3B\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+        } else
+#endif
+        {
+            e->model.opengl = ds4_opengl_open();
+            if (!e->model.opengl) {
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
         }
     }
 #endif
@@ -77147,7 +77251,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             return 1;
         }
 #ifdef DS4_OPENGL
-        const bool qwen4_gl = e->backend == DS4_BACKEND_OPENGL && e->model.opengl &&
+        const bool qwen4_gl = e->backend == DS4_BACKEND_OPENGL &&
                               DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
         if (ds4_model_is_qwen4() && !qwen4_gl) {
 #else
@@ -77170,6 +77274,23 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             s->prefill_cap = qwen4_opengl_chunk((uint32_t)ctx_size, e->prefill_chunk);
             /* Allocate the recurrent buffers on the first sync. */
             s->qwen4_ref = xcalloc(1, sizeof(*s->qwen4_ref));
+#ifdef DS4_METAL_GRAPH
+            if (e->model.graph_socket) {
+                s->prefill_cap = qwen4_prefill_chunk_resolve((uint32_t)ctx_size, e->prefill_chunk);
+                s->qwen4_ref->cap = (uint32_t)ctx_size;
+                s->qwen4_ref->graph_fd = graph_connect(e->model.graph_socket, e->model.fd,
+                                                       e->model.file_size, ctx_size, DS4_N_VOCAB);
+                if (s->qwen4_ref->graph_fd < 0) {
+                    fprintf(stderr, "ds4: Metal graph handshake failed, check socket, context and GGUF\n");
+                    ds4_session_free(s);
+                    return 1;
+                }
+            } else
+#endif
+            if (!e->model.opengl) {
+                ds4_session_free(s);
+                return 1;
+            }
         } else
 #endif
         {
@@ -77701,6 +77822,10 @@ void ds4_session_free(ds4_session *s) {
     ds4_dist_session_free(s->distributed);
 #ifdef DS4_OPENGL
     if (s->qwen4_ref) {
+#ifdef DS4_METAL_GRAPH
+        if (s->engine->model.graph_socket && s->qwen4_ref->graph_fd >= 0)
+            close(s->qwen4_ref->graph_fd);
+#endif
         qwen4_ref_state_free(s->qwen4_ref);
         free(s->qwen4_ref);
     } else
@@ -79751,23 +79876,39 @@ static int qwen4_opengl_sync(ds4_session *s, const ds4_tokens *prompt, char *err
             return 1;
         }
     }
-    if (start == 0) {
+    if (!start && e->model.opengl) {
         qwen4_ref_state_free(s->qwen4_ref);
         qwen4_ref_state_init(s->qwen4_ref, (uint32_t)s->ctx_size);
-        s->checkpoint.len = 0;
     }
-    /* Only the last row produces logits. A partially evaluated prompt
-     * cannot be sampled or reused as a valid checkpoint. */
+    /* A zero position starts a fresh timeline on either backend. A partial
+     * prompt cannot be sampled or reused as a valid checkpoint. */
+    s->checkpoint.len = start;
     s->checkpoint_valid = false;
-    const bool profile = getenv("DS4_OPENGL_PROFILE") != NULL;
+    const bool profile = getenv("DS4_OPENGL_PROFILE") != NULL && e->model.opengl;
     for (int i = start; i < prompt->len; ) {
-        const uint64_t before = ds4_opengl_dispatches(e->model.opengl);
+        const uint64_t before = profile ? ds4_opengl_dispatches(e->model.opengl) : 0;
         uint32_t nt = (uint32_t)(prompt->len - i);
         if (nt > s->prefill_cap) nt = s->prefill_cap;
         bool last = i + (int)nt == prompt->len;
-        if (ds4_session_cancelled(s) ||
-            !qwen4_ref_forward(&e->model, &e->weights, s->qwen4_ref, prompt->v + i,
-                               (uint32_t)i, nt, last ? s->logits : NULL, NULL, NULL, s)) {
+        bool interrupted = ds4_session_cancelled(s);
+        if (!interrupted) {
+#ifdef DS4_METAL_GRAPH
+            if (e->model.graph_socket) {
+                if (!graph_step(s->qwen4_ref->graph_fd, GRAPH_PREFILL, i, prompt->v + i, nt,
+                                s->logits, DS4_N_VOCAB)) {
+                    ds4_session_invalidate(s);
+                    snprintf(err, errlen, "Metal graph prefill failed at token %d", i);
+                    return 1;
+                }
+                interrupted = ds4_session_cancelled(s);
+            } else
+#endif
+            {
+                interrupted = !qwen4_ref_forward(&e->model, &e->weights, s->qwen4_ref, prompt->v + i,
+                                                 (uint32_t)i, nt, last ? s->logits : NULL, NULL, NULL, s);
+            }
+        }
+        if (interrupted) {
             ds4_session_invalidate(s);
             snprintf(err, errlen, "interrupted");
             return DS4_SESSION_SYNC_INTERRUPTED;
@@ -82104,8 +82245,20 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
             snprintf(err, errlen, "invalid Qwen4 decode at position %d for token %d", s->checkpoint.len, token);
             return 1;
         }
-        qwen4_ref_forward_token(&s->engine->model, &s->engine->weights, s->qwen4_ref,
-                                token, (uint32_t)s->checkpoint.len, s->logits, NULL, NULL);
+#ifdef DS4_METAL_GRAPH
+        if (s->engine->model.graph_socket) {
+            if (!graph_step(s->qwen4_ref->graph_fd, GRAPH_EVAL, s->checkpoint.len, &token, 1,
+                            s->logits, DS4_N_VOCAB)) {
+                ds4_session_invalidate(s);
+                snprintf(err, errlen, "Metal graph decode failed");
+                return 1;
+            }
+        } else
+#endif
+        {
+            qwen4_ref_forward_token(&s->engine->model, &s->engine->weights, s->qwen4_ref,
+                                    token, (uint32_t)s->checkpoint.len, s->logits, NULL, NULL);
+        }
         token_vec_push(&s->checkpoint, token);
         return 0;
     }

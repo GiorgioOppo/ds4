@@ -141,6 +141,65 @@ static void check_qwen4_bf16(ds4_opengl *gl) {
         result[0] != 1 || result[1] != -129) ds4_die("BF16 lost precision under cancellation");
 }
 
+/* Three distinct active experts, one unused, a repeated route and a different
+ * top-k order. In the 32 KiB test build each tile holds exactly one expert. */
+static void check_qwen4_moe(ds4_opengl *gl) {
+    if (getenv("DS4_METAL_SOCKET")) return;
+    enum { E = 512, F = 256, NE = 4, K = 2, NT = 3, bytes = E * F / 256 * 144 * NE };
+    const ds4_shape saved = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_QWEN4_35B;
+    g_ds4_shape.n_embd = E;
+    g_ds4_shape.n_ff_exp = F;
+    g_ds4_shape.n_expert = NE;
+    g_ds4_shape.n_expert_used = K;
+    typedef struct {
+        uint8_t weights[3 * bytes];
+        float router[E * NE], shared[E * F];
+    } fixture;
+    static fixture data;
+    for (unsigned b = 0; b < sizeof(data.weights) / 144; b++) {
+        uint8_t *p = data.weights + b * 144;
+        const uint16_t scale[2] = {f32_to_f16((1 + b%7) / 65536.f), f32_to_f16((1 + b%11) / 8192.f)};
+        memcpy(p, scale, sizeof(scale));
+        for (unsigned j = 4; j < 144; j++) p[j] = (uint8_t)(b*179 + j*71 + (b>>5));
+    }
+    for (int e = 0; e < NE; e++) data.router[e*E + e] = 1;
+    ds4_model m = {.map = (const uint8_t *)&data, .size = sizeof(data)};
+    ds4_tensor gate = {.type = DS4_TENSOR_Q4_K, .ndim = 3, .dim = {E,F,NE}, .bytes = bytes};
+    ds4_tensor up = gate, down = gate;
+    up.abs_offset = bytes;
+    down.abs_offset = 2 * bytes;
+    down.dim[0] = F;
+    down.dim[1] = E;
+    ds4_tensor router = {.type = DS4_TENSOR_F32, .ndim = 2, .dim = {E,NE},
+                         .abs_offset = offsetof(fixture, router), .bytes = sizeof(data.router)};
+    ds4_tensor shared = {.type = DS4_TENSOR_F32, .ndim = 2, .dim = {E,F},
+                         .abs_offset = offsetof(fixture, shared), .bytes = sizeof(data.shared)};
+    ds4_tensor sd = shared, sg = shared;
+    sd.dim[0] = F;
+    sd.dim[1] = E;
+    sg.dim[1] = 1;
+    ds4_layer_weights layer = {.ffn_gate_exps = &gate, .ffn_up_exps = &up, .ffn_down_exps = &down,
+                               .ffn_gate_inp = &router, .ffn_gate_shexp = &shared, .ffn_up_shexp = &shared,
+                               .ffn_down_shexp = &sd, .ffn_gate_inp_shexp = &sg};
+    float x[NT * E] = {[0] = 2, [3] = 3, [E] = 2, [E+1] = 1, [2*E] = 3, [2*E+3] = 1};
+    for (int i = 0; i < NT * E; i++) if (i % E >= NE) x[i] = (i*37%131 - 65) / 127.f;
+    const char *limit = getenv("DS4_OPENGL_CACHE_MIB");
+    const bool resident = !limit || strtoul(limit, NULL, 10) != 0;
+    for (int nt = NT; nt > 0; nt -= 2) {
+        float cpu[NT*E] = {0}, gpu[NT*E] = {0};
+        const uint64_t before = ds4_opengl_dispatches(gl);
+        m.opengl = NULL;
+        qwen4_ref_moe(&m, &layer, x, cpu, nt);
+        m.opengl = gl;
+        qwen4_ref_moe(&m, &layer, x, gpu, nt);
+        const uint64_t expected = resident ? (nt == NT ? 7 : 5) : 0;
+        if (ds4_opengl_dispatches(gl) - before != expected) ds4_die("unexpected Q4_K expert dispatch count");
+        check_projection("Qwen4 Q4_K experts", cpu, gpu, NT*E);
+    }
+    g_ds4_shape = saved;
+}
+
 /* Keep the Flash embedding and output path but skip the transformer blocks. */
 static void check_session(ds4_opengl *gl) {
     enum { width = 256, vocab = 7, hc = 4 };
@@ -200,10 +259,13 @@ static void *check_worker(void *arg) {
     return NULL;
 }
 
+#include "test_opengl_state.inc"
+
 int main(void) {
     fill_weights(projections, sizeof(projections));
     ds4_opengl *gl = ds4_opengl_open();
     if (!gl) return 1;
+    check_qwen4_moe(gl);
     /* Three 34-byte blocks per row, odd row count, partial last block. */
     check_shape(gl, 95, 5);
     /* Cross a 64-block boundary and the 16-token dispatch limit. */
@@ -215,6 +277,7 @@ int main(void) {
     if (pthread_create(&worker, NULL, check_worker, gl) || pthread_join(worker, NULL))
         ds4_die("OpenGL worker test failed");
     check_qwen4_bf16(gl);
+    check_qwen4_state(gl);
     check_shape(gl, 32, 1);
     check_session(gl);
     printf("OpenGL Q8_0 and BF16 parity passed (%" PRIu64 " dispatches)\n", ds4_opengl_dispatches(gl));

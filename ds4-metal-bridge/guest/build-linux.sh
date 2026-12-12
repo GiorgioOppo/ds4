@@ -16,8 +16,9 @@ trap 'rm -rf "$build"' EXIT
 cp "$src"/*.c "$src"/*.h "$src"/*.inc "$src"/Makefile "$build/"
 cp -R "$src"/third_party "$build/"
 mkdir "$build/tests"
-cp "$src/tests/test_opengl.c" "$src/tests/bench_opengl.c" "$build/tests/"
-make -C "$build" -j3 NATIVE_CPU_FLAG=-march=armv8.2-a+dotprod+fp16 opengl tests/test_opengl tests/bench_opengl
+cp "$src/tests/test_opengl.c" "$src/tests/test_opengl_state.inc" "$src/tests/bench_opengl.c" "$build/tests/"
+make -C "$build" -j3 NATIVE_CPU_FLAG=-march=armv8.2-a+dotprod+fp16 \
+    CPPFLAGS="-DDS4_METAL_GRAPH -I$base" opengl tests/test_opengl tests/bench_opengl
 cp "$build/ds4-server" "$build/ds4-bench" "$build/tests/test_opengl" "$build/tests/bench_opengl" .
 strip ds4-server ds4-bench test_opengl bench_opengl
 sha256sum libds4metal.so qwen_tile ds4-server ds4-bench test_opengl bench_opengl > SHA256SUMS

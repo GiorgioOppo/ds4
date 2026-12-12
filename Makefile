@@ -104,6 +104,10 @@ ds4: ds4_cli.o ds4_help.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args.o $(CORE_
 ds4-server: ds4_server.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_server.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
 
+ds4-metal-bridge/.build/ds4-graph-host: ds4-metal-bridge/graph-host.c ds4-metal-bridge/graph-protocol.h ds4.h $(CORE_OBJS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -I. -o $@ $< $(CORE_OBJS) $(METAL_LDLIBS)
+
 ds4-bench: ds4_bench.o ds4_help.o ds4_gpu_args.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ ds4_bench.o ds4_help.o ds4_gpu_args.o $(CORE_OBJS) $(METAL_LDLIBS)
 
@@ -455,7 +459,7 @@ rocm: strix-halo
 # No graph backend or CUDA toolchain is required. Keep build-specific objects
 # separate so switching between 'make cpu' and 'make opengl' is safe.
 .PHONY: opengl test-opengl bench-opengl
-OPENGL_FLAGS = $(CFLAGS) -DDS4_NO_GPU -DDS4_OPENGL
+OPENGL_FLAGS = $(CPPFLAGS) $(CFLAGS) -DDS4_NO_GPU -DDS4_OPENGL
 OPENGL_LIBS = $(LDLIBS) -lEGL -lGL
 HOST_OBJS = $(filter-out ds4_cpu.o,$(CPU_CORE_OBJS))
 OPENGL_CORE = ds4_gl.o ds4_opengl.o ds4_help_gl.o $(HOST_OBJS)
@@ -471,17 +475,17 @@ opengl: $(OPENGL_FRONTENDS) $(OPENGL_CORE) ds4_eval_cases.o ds4_prompt_prefix.o 
 $(OPENGL_FRONTENDS) ds4_gl.o ds4_help_gl.o: %_gl.o: %.c
 	$(CC) $(OPENGL_FLAGS) -MMD -MP -Wno-unused-function -c -o $@ $<
 
--include $(OPENGL_FRONTENDS:.o=.d) ds4_gl.d ds4_help_gl.d tests/test_opengl.d
+-include $(OPENGL_FRONTENDS:.o=.d) ds4_gl.d ds4_help_gl.d ds4_opengl.d tests/ds4_opengl.d tests/test_opengl.d
 
 ds4_opengl.o: ds4_opengl.c ds4_opengl.h
-	$(CC) $(CFLAGS) -c -o $@ $<
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 tests/test_opengl.o: tests/test_opengl.c
 	$(CC) $(OPENGL_FLAGS) -MMD -MP -Wno-unused-function -I. -c -o $@ $<
 
 # Exercise both row and token splitting with small synthetic tensors.
 tests/ds4_opengl.o: ds4_opengl.c ds4_opengl.h
-	$(CC) $(CFLAGS) -DDS4_OPENGL_TILE_BYTES=32768 -c -o $@ $<
+	$(CC) $(CFLAGS) -MMD -MP -DDS4_OPENGL_TILE_BYTES=32768 -c -o $@ $<
 
 tests/test_opengl: tests/test_opengl.o tests/ds4_opengl.o $(HOST_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(OPENGL_LIBS)
@@ -1602,7 +1606,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
-	rm -f tests/test_opengl tests/bench_opengl tests/test_opengl.d *_gl.d
+	rm -f tests/test_opengl tests/bench_opengl tests/test_opengl.d tests/ds4_opengl.d ds4_opengl.d *_gl.d
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

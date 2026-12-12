@@ -68,9 +68,8 @@ static const char *q8_source =
     "    if (lane == 0u) y[token * gl_NumWorkGroups.x + row] = sum;\n"
     "}\n";
 
-/* Keep a row's weight words hot across tokens. The matrix and input vectors
- * are compact, including for the final tile. Use two independent FP64 sums
- * and a two-stage reduction to avoid a serial 64-term loop on lane zero. */
+/* Reuse each weight word across four consecutive tokens. Keep the two
+ * independent FP64 sums and reduction order of the single-token path. */
 static const char *bf16_source =
     "#version 430 core\n"
     "layout(local_size_x=64) in;\n"
@@ -78,39 +77,134 @@ static const char *bf16_source =
     "layout(std430,binding=1) readonly buffer X { float x[]; };\n"
     "layout(std430,binding=3) writeonly buffer Y { float y[]; };\n"
     "layout(location=0) uniform uint width;\n"
-    "shared double partial[64];\n"
+    "layout(location=1) uniform uint tokens;\n"
+    "shared dvec4 partial[64];\n"
+    "dvec4 inputs(uvec4 offset, uint i) {\n"
+    "    return dvec4(x[offset.x+i], x[offset.y+i], x[offset.z+i], x[offset.w+i]);\n"
+    "}\n"
     "void main() {\n"
     "    uint lane = gl_LocalInvocationID.x;\n"
     "    uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;\n"
-    "    uint row = id / gl_NumWorkGroups.y, token = id % gl_NumWorkGroups.y;\n"
+    "    uint row = id / gl_NumWorkGroups.y, token = 4u * (id % gl_NumWorkGroups.y);\n"
     "    uint start = row * width, xb = token * width;\n"
-    "    dvec2 sum = dvec2(0.0);\n"
-    "    if ((width & 1u) == 0u) {\n"
-    "        for (uint i = 2u*lane; i < width; i += 128u) {\n"
-    "            uint pair = w[(start+i)/2u];\n"
-    "            sum.x += double(uintBitsToFloat(pair << 16)) * double(x[xb+i]);\n"
-    "            sum.y += double(uintBitsToFloat(pair & 0xffff0000u)) * double(x[xb+i+1u]);\n"
-    "        }\n"
-    "    } else {\n"
+    "    uint count = min(tokens - token, 4u);\n"
+    "    uvec4 offset = xb + width * min(uvec4(0,1,2,3), count - 1u);\n"
+    "    dvec4 a = dvec4(0.0), b = dvec4(0.0);\n"
+    "    if ((width & 1u) != 0u) {\n"
     "        for (uint i = lane; i < width; i += 64u) {\n"
     "            uint h = start+i, word = w[h/2u];\n"
     "            uint bits = (h & 1u) == 0u ? word << 16 : word & 0xffff0000u;\n"
-    "            sum.x += double(uintBitsToFloat(bits)) * double(x[xb+i]);\n"
+    "            a += double(uintBitsToFloat(bits)) * inputs(offset, i);\n"
+    "        }\n"
+    "    } else if (count == 1u) {\n"
+    "        for (uint i = 2u*lane; i < width; i += 128u) {\n"
+    "            uint pair = w[(start+i)/2u];\n"
+    "            a.x += double(uintBitsToFloat(pair << 16)) * double(x[xb+i]);\n"
+    "            b.x += double(uintBitsToFloat(pair & 0xffff0000u)) * double(x[xb+i+1u]);\n"
+    "        }\n"
+    "    } else {\n"
+    "        for (uint i = 2u*lane; i < width; i += 128u) {\n"
+    "            uint pair = w[(start+i)/2u];\n"
+    "            a += double(uintBitsToFloat(pair << 16)) * inputs(offset, i);\n"
+    "            b += double(uintBitsToFloat(pair & 0xffff0000u)) * inputs(offset, i+1u);\n"
     "        }\n"
     "    }\n"
-    "    partial[lane] = sum.x + sum.y;\n"
+    "    partial[lane] = a + b;\n"
     "    barrier();\n"
     "    if (lane < 8u) {\n"
-    "        double v = partial[lane];\n"
+    "        dvec4 v = partial[lane];\n"
     "        for (uint i = 8u; i < 64u; i += 8u) v += partial[lane+i];\n"
     "        partial[lane] = v;\n"
     "    }\n"
     "    barrier();\n"
     "    if (lane == 0u) {\n"
-    "        double v = partial[0];\n"
+    "        dvec4 v = partial[0];\n"
     "        for (uint i = 1u; i < 8u; i++) v += partial[i];\n"
-    "        y[token * gl_NumWorkGroups.x + row] = float(v);\n"
+    "        for (uint j = 0u; j < count; ++j)\n"
+    "            y[(token+j) * gl_NumWorkGroups.x + row] = float(v[j]);\n"
     "    }\n"
+    "}\n";
+
+/* One group consumes a Q4_K row for a routed token, four weights per
+ * lane per 144-byte block. Gate and up share the input and feed SwiGLU
+ * directly. The second pass reads that activation for the down projection. */
+static const char *expert_source =
+    "#version 430 core\n"
+    "layout(local_size_x=64) in;\n"
+    "layout(std430,binding=0) readonly buffer W { uint w[]; };\n"
+    "layout(std430,binding=1) readonly buffer X { vec4 x[]; };\n"
+    "struct Route { uint expert; float weight; };\n"
+    "layout(std430,binding=2) readonly buffer R { Route route[]; };\n"
+    "layout(std430,binding=4) readonly buffer U { uint up[]; };\n"
+    "layout(std430,binding=5) buffer H { float mid[]; };\n"
+    "layout(std430,binding=6) writeonly buffer D { float part[]; };\n"
+    "layout(std430,binding=7) readonly buffer P { uint order[]; };\n"
+    "layout(location=0) uniform uint used;\n"
+    "layout(location=1) uniform uint width;\n"
+    "layout(location=2) uniform uint down;\n"
+    "layout(location=3) uniform uint first;\n"
+    "layout(location=4) uniform uint start;\n"
+    "shared dvec2 partial[64];\n"
+    "uint wordAt(bool u, uint i) { return u ? up[i] : w[i]; }\n"
+    "vec4 decode4(bool u, uint base, uint lane) {\n"
+    "    uint g = lane >> 3u, shift = (g & 3u) * 8u;\n"
+    "    vec2 d = unpackHalf2x16(wordAt(u,base));\n"
+    "    uint a = wordAt(u,base+1u) >> shift, b = wordAt(u,base+2u) >> shift;\n"
+    "    uint c = wordAt(u,base+3u) >> shift;\n"
+    "    uint sc = g < 4u ? a & 63u : (c & 15u) | ((a & 192u) >> 2u);\n"
+    "    uint mn = g < 4u ? b & 63u : ((c >> 4u) & 15u) | ((b & 192u) >> 2u);\n"
+    "    uint q = wordAt(u,base + 4u + (g >> 1u)*8u + (lane & 7u)) >> ((g & 1u)*4u);\n"
+    "    vec4 values = vec4((uvec4(q) >> uvec4(0,8,16,24)) & 15u);\n"
+    "    return (d.x * float(sc)) * values - d.y * float(mn);\n"
+    "}\n"
+    "void main() {\n"
+    "    uint lane = gl_LocalInvocationID.x, rows = gl_NumWorkGroups.x;\n"
+    "    uint pair = order[start+gl_WorkGroupID.y], row = gl_WorkGroupID.x;\n"
+    "    uint r = (route[pair].expert - first)*rows + row;\n"
+    "    uint xb = (down == 0u ? pair / used : pair) * width;\n"
+    "    dvec2 sum = dvec2(0.0);\n"
+    "    for (uint b = 0u; b < width/256u; ++b) {\n"
+    "        uint p = (r*(width/256u)+b)*36u;\n"
+    "        uint i = xb + b*256u + 4u*lane;\n"
+    "        vec4 v = down == 0u ? x[i/4u] : vec4(mid[i],mid[i+1u],mid[i+2u],mid[i+3u]);\n"
+    "        sum.x += dot(dvec4(decode4(false,p,lane)),dvec4(v));\n"
+    "        if (down == 0u) sum.y += dot(dvec4(decode4(true,p,lane)),dvec4(v));\n"
+    "    }\n"
+    "    partial[lane] = sum;\n"
+    "    barrier();\n"
+    "    if (lane < 8u) {\n"
+    "        dvec2 v = partial[lane];\n"
+    "        for (uint i = 8u; i < 64u; i += 8u) v += partial[lane+i];\n"
+    "        partial[lane] = v;\n"
+    "    }\n"
+    "    barrier();\n"
+    "    if (lane == 0u) {\n"
+    "        dvec2 v = partial[0];\n"
+    "        for (uint i = 1u; i < 8u; ++i) v += partial[i];\n"
+    "        if (down == 0u) {\n"
+    "            float a = float(v.x), e = exp(-abs(a));\n"
+    "            float sigmoid = (a >= 0.0 ? 1.0 : e) / (1.0 + e);\n"
+    "            mid[pair*rows+row] = (a * sigmoid) * float(v.y);\n"
+    "        } else part[pair*rows+row] = float(v.x);\n"
+    "    }\n"
+    "}\n";
+
+/* After all expert tiles have run, restore the original top-k summation order. */
+static const char *reduce_source =
+    "#version 430 core\n"
+    "layout(local_size_x=64) in;\n"
+    "struct Route { uint expert; float weight; };\n"
+    "layout(std430,binding=2) readonly buffer R { Route route[]; };\n"
+    "layout(std430,binding=3) writeonly buffer Y { float y[]; };\n"
+    "layout(std430,binding=6) readonly buffer D { float part[]; };\n"
+    "layout(location=0) uniform uint used;\n"
+    "void main() {\n"
+    "    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y;\n"
+    "    uint width = gl_NumWorkGroups.x * 64u;\n"
+    "    precise float sum = 0.0;\n"
+    "    for (uint k = t*used; k < (t+1u)*used; ++k)\n"
+    "        sum += route[k].weight * part[k*width+i];\n"
+    "    y[t*width+i] = sum;\n"
     "}\n";
 
 typedef struct {
@@ -125,9 +219,12 @@ struct ds4_opengl {
     EGLSurface surface;
     pthread_mutex_t lock;
     bool failed, bf16_logged;
+    GLuint linear_program, attention_program;
     uint64_t dispatches;
-    GLuint q8_program, bf16_program, buffers[4];
-    size_t capacity[4];
+    GLuint q8_program, bf16_program, buffers[8];
+    GLuint expert_program, reduce_program;
+    bool native_gl, experts_logged;
+    size_t capacity[8];
     size_t cache_left, count;
     weight_tile cache[1024];
 };
@@ -234,7 +331,9 @@ ds4_opengl *ds4_opengl_open(void) {
     }
     fprintf(stderr, "ds4: OpenGL %s, %s (Q8_0 and BF16 projections, %zu MiB cache limit)\n",
             glGetString(GL_VERSION), glGetString(GL_RENDERER), mib);
-    glGenBuffers(4, gl->buffers);
+    /* The projection-only adapter accepts just Q8_0 and BF16 shaders. */
+    gl->native_gl = !getenv("DS4_METAL_SOCKET");
+    glGenBuffers(8, gl->buffers);
     if (!build_program(&gl->q8_program, q8_source, "Q8_0") ||
         !build_program(&gl->bf16_program, bf16_source, "BF16") ||
         !eglMakeCurrent(gl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
@@ -275,19 +374,19 @@ static void bind_buffer(ds4_opengl *gl, unsigned binding, const void *data, size
 
 /* Pin the first immutable tiles up to the budget. Streaming the remainder
  * avoids evicting the entire cache on every pass through the layers. */
-static void bind_weights(ds4_opengl *gl, const uint8_t *data, size_t bytes) {
+static GLuint cached_weights(ds4_opengl *gl, const uint8_t *data, size_t bytes) {
     for (size_t i = 0; i < gl->count; i++) {
         const weight_tile *t = &gl->cache[i];
-        if (t->data == data && t->bytes == bytes) {
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, t->buffer);
-            return;
-        }
+        if (t->data == data && t->bytes == bytes) return t->buffer;
     }
+    return 0;
+}
+
+static GLuint pin_weights(ds4_opengl *gl, const uint8_t *data, size_t bytes) {
+    GLuint buffer = cached_weights(gl, data, bytes);
+    if (buffer) return buffer;
     size_t padded = (bytes + 3) & ~(size_t)3;
-    if (padded > gl->cache_left || gl->count == sizeof(gl->cache) / sizeof(gl->cache[0])) {
-        bind_buffer(gl, 0, data, bytes);
-        return;
-    }
+    if (padded > gl->cache_left || gl->count == sizeof(gl->cache) / sizeof(gl->cache[0])) return 0;
     weight_tile *t = &gl->cache[gl->count++];
     t->data = data;
     t->bytes = bytes;
@@ -296,7 +395,13 @@ static void bind_weights(ds4_opengl *gl, const uint8_t *data, size_t bytes) {
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, t->buffer);
     glBufferData(GL_SHADER_STORAGE_BUFFER, padded, padded == bytes ? data : NULL, GL_STATIC_DRAW);
     if (padded != bytes) glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, bytes, data);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, t->buffer);
+    return t->buffer;
+}
+
+static void bind_weights(ds4_opengl *gl, const uint8_t *data, size_t bytes) {
+    GLuint buffer = pin_weights(gl, data, bytes);
+    if (buffer) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+    else bind_buffer(gl, 0, data, bytes);
 }
 
 static size_t min_size(size_t a, size_t b) {
@@ -305,11 +410,11 @@ static size_t min_size(size_t a, size_t b) {
 
 /* Both kernels return token-major rows. A split matrix needs a strided
  * scatter on the host. A complete matrix or a single token is contiguous. */
-static bool dispatch_tile(ds4_opengl *gl, float *out, size_t rows, size_t nr, size_t nt) {
+static bool dispatch_tile(ds4_opengl *gl, float *out, size_t rows, size_t nr, size_t nt, size_t groups_y) {
     const size_t bytes = nt * nr * sizeof(float);
     bind_buffer(gl, 3, NULL, bytes);
     if (glGetError() != GL_NO_ERROR) return false;
-    glDispatchCompute(nr, nt, 1);
+    glDispatchCompute(nr, groups_y, 1);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     if (nt == 1 || nr == rows) {
         glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, bytes, out);
@@ -349,7 +454,7 @@ static bool project_q8(ds4_opengl *gl, float *out, const uint8_t *weights,
             const size_t nt = min_size(tokens - t, token_cap);
             bind_buffer(gl, 1, xq + t * stride * 32, nt * stride * 32);
             bind_buffer(gl, 2, scales + t * stride, nt * stride * sizeof(float));
-            if (!dispatch_tile(gl, out + t * rows + r, rows, nr, nt)) return false;
+            if (!dispatch_tile(gl, out + t * rows + r, rows, nr, nt, nt)) return false;
         }
     }
     return true;
@@ -407,11 +512,12 @@ bool ds4_opengl_bf16_batch(ds4_opengl *gl, float *out, const uint16_t *weights,
     glUniform1ui(0, width);
     for (size_t t = 0; t < tokens; t += token_cap) {
         const size_t nt = min_size(tokens - t, token_cap);
+        glUniform1ui(1, nt);
         bind_buffer(gl, 1, x + t * width, nt * width * sizeof(float));
         for (size_t r = 0; r < rows; r += row_cap) {
             const size_t nr = min_size(rows - r, row_cap);
             bind_weights(gl, (const uint8_t *)weights + r * row_bytes, nr * row_bytes);
-            if (!dispatch_tile(gl, out + t * rows + r, rows, nr, nt)) return end_projection(gl, false);
+            if (!dispatch_tile(gl, out + t * rows + r, rows, nr, nt, (nt + 3) / 4)) return end_projection(gl, false);
         }
     }
     if (!gl->bf16_logged) {
@@ -426,3 +532,98 @@ bool ds4_opengl_bf16(ds4_opengl *gl, float *out, const uint16_t *weights,
                      const float *x, uint64_t width, uint64_t rows) {
     return ds4_opengl_bf16_batch(gl, out, weights, x, width, rows, 1);
 }
+
+bool ds4_opengl_q4_moe(ds4_opengl *gl, float *out, const float *x,
+                       const uint8_t *gate, const uint8_t *up, const uint8_t *down,
+                       const ds4_opengl_route *routes, uint32_t tokens, uint32_t used,
+                       uint32_t experts, uint32_t width, uint32_t hidden) {
+    enum { max_experts = 512, max_used = 16, max_bytes = 64 << 20 };
+    _Static_assert(sizeof(ds4_opengl_route) == 8, "Q4_K std430 route layout");
+    if (!gl || !gl->native_gl || !out || !x || !gate || !up || !down || !routes ||
+        !tokens || tokens > DS4_OPENGL_BATCH || !used || used > max_used ||
+        used > experts || experts > max_experts ||
+        !width || width % 256 || !hidden || hidden % 256 ||
+        width > 65535 || hidden > 65535) return false;
+    const uint32_t pairs = tokens * used;
+    const size_t stride = (size_t)width / 256 * hidden * 144;
+    if (stride > max_bytes || experts > SIZE_MAX / 3 / stride ||
+        width > max_bytes / sizeof(float) / pairs || hidden > max_bytes / sizeof(float) / pairs)
+        return false;
+
+    /* Count-sort by expert for weight locality. Each tile covers whole
+     * experts, so all three matrices use the same subrange of this list. */
+    uint32_t offsets[max_experts + 1] = {0}, order[DS4_OPENGL_BATCH * max_used];
+    for (uint32_t i = 0; i < pairs; i++) {
+        if (routes[i].expert >= experts) return false;
+        offsets[routes[i].expert]++;
+    }
+    for (uint32_t e = 1; e <= experts; e++) offsets[e] += offsets[e-1];
+    for (uint32_t i = pairs; i > 0; i--) order[--offsets[routes[i-1].expert]] = i-1;
+
+    /* A 35B layer has three 144 MiB matrices. Cache the whole layer or
+     * leave it on the CPU, never stream it again for every generated token. */
+    uint32_t cap = min_size(DS4_OPENGL_TILE_BYTES, max_bytes) / stride;
+    if (cap == 0) cap = 1;
+    const uint32_t tiles = (experts + cap - 1) / cap;
+    if (!begin_projection(gl)) return false;
+    if ((3 * stride * experts > gl->cache_left ||
+         3 * tiles > sizeof(gl->cache) / sizeof(gl->cache[0]) - gl->count) &&
+        !cached_weights(gl, gate, min_size(experts, cap) * stride)) {
+        end_projection(gl, true);
+        return false;
+    }
+    if (!gl->expert_program &&
+        (!build_program(&gl->expert_program, expert_source, "Q4_K experts") ||
+         !build_program(&gl->reduce_program, reduce_source, "Q4_K reduction")))
+        return end_projection(gl, false);
+
+    const size_t bytes = (size_t)tokens * width * sizeof(float);
+    bind_buffer(gl, 1, x, bytes);
+    bind_buffer(gl, 2, routes, pairs * sizeof(*routes));
+    bind_buffer(gl, 5, NULL, (size_t)pairs * hidden * sizeof(float));
+    bind_buffer(gl, 6, NULL, (size_t)pairs * width * sizeof(float));
+    bind_buffer(gl, 7, order, pairs * sizeof(*order));
+    glUseProgram(gl->expert_program);
+    glUniform1ui(0, used);
+    unsigned dispatches = 0;
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        glUniform1ui(1, pass ? hidden : width);
+        glUniform1ui(2, pass);
+        for (uint32_t e = 0; e < experts; e += cap) {
+            const uint32_t n = min_size(cap, experts - e);
+            const GLuint matrix = pin_weights(gl, (pass ? down : gate) + e * stride, n * stride);
+            if (!matrix) return end_projection(gl, false);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, matrix);
+            if (!pass) {
+                const GLuint u = pin_weights(gl, up + e * stride, n * stride);
+                if (!u) return end_projection(gl, false);
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, u);
+            }
+            if (glGetError() != GL_NO_ERROR) return end_projection(gl, false);
+            const uint32_t count = offsets[e+n] - offsets[e];
+            if (!count) continue;
+            glUniform1ui(3, e);
+            glUniform1ui(4, offsets[e]);
+            glDispatchCompute(pass ? width : hidden, count, 1);
+            dispatches++;
+        }
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    }
+    glUseProgram(gl->reduce_program);
+    glUniform1ui(0, used);
+    bind_buffer(gl, 3, NULL, bytes);
+    if (glGetError() != GL_NO_ERROR) return end_projection(gl, false);
+    glDispatchCompute(width / 64, tokens, 1);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, bytes, out);
+    if (glGetError() != GL_NO_ERROR) return end_projection(gl, false);
+    __atomic_fetch_add(&gl->dispatches, dispatches + 1, __ATOMIC_RELAXED);
+    if (!gl->experts_logged) {
+        fprintf(stderr, "ds4: OpenGL Q4_K routed experts completed (%u of %u, %u tokens)\n",
+                used, experts, tokens);
+        gl->experts_logged = true;
+    }
+    return end_projection(gl, true);
+}
+
+#include "ds4_opengl_state.inc"

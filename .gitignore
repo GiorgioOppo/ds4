@@ -42,6 +42,8 @@
 /tests/test_opengl
 /tests/bench_opengl
 /tests/test_opengl.d
+/tests/ds4_opengl.d
+/ds4_opengl.d
 /*_gl.d
 /tests/test_web_recovery
 /tests/test_quality_api
