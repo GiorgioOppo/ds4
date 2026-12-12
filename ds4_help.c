@@ -130,7 +130,11 @@ static const char *tool_usage(ds4_help_tool tool) {
 static const char *tool_summary(ds4_help_tool tool) {
     switch (tool) {
     case DS4_HELP_DS4:
+#ifdef DS4_OPENGL
+        return "Chat with DeepSeek V4 or Qwen4-35B, run one-shot prompts, or inspect a GGUF.";
+#else
         return "Chat with a local DwarfStar model, run one-shot prompts, inspect models, or coordinate distributed inference.";
+#endif
     case DS4_HELP_SERVER:
         return "Serve one loaded DwarfStar model through OpenAI, Responses, Anthropic, and completion-compatible HTTP APIs.";
     case DS4_HELP_AGENT:
@@ -147,6 +151,11 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
                                 ds4_help_tool tool, bool full) {
     title(fp, c, "Model And Runtime");
     opt(fp, c, "-m, --model FILE", "GGUF model path. Default: ds4flash.gguf");
+#ifdef DS4_OPENGL
+    opt(fp, c, "--opengl", "Run DeepSeek V4 Q8_0 or Qwen4-35B BF16 projections on OpenGL 4.3 (experimental, default).");
+    opt(fp, c, "--cpu", "Run entirely on the CPU without initializing OpenGL.");
+    opt(fp, c, "--backend NAME", "Choose opengl or cpu.");
+#else
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
         opt(fp, c, "--vision FILE", "Supply a vision encoder GGUF or override the one built into Qwen4-35B.");
     }
@@ -162,6 +171,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
         opt(fp, c, "--cuda-tensor-parallel", "Enable the paired DeepSeek tensor/expert path on an even multi-GPU CUDA placement.");
     }
 #endif
+#endif
     if (tool != DS4_HELP_BENCH) {
         opt(fp, c, "-c, --ctx N", "Allocated context tokens.");
     }
@@ -169,6 +179,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
         opt(fp, c, "-n, --tokens N", "Default max output tokens when clients omit a limit.");
     }
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
+#ifndef DS4_OPENGL
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
     opt(fp, c, "--ngrams-in-ram", "Preload Qwen BF16 n-grams into host RAM. The default reads selected rows from disk.");
     opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm: opt in to SSD-backed model streaming instead of full residency.");
@@ -176,7 +187,13 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache target. N requests dynamic expert slots; NGB also reserves two full prefill layers. Either may be reduced to fit the model, graph, context, and backend working set.");
     opt(fp, c, "--ssd-streaming-full-layers N", "GLM Metal streaming: keep the first N routed layers fully resident. Default: auto from NGB expert budget; use 0 to disable.");
     opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. DeepSeek auto-seeds by default; GLM demand-fills unless N is explicit.");
+#endif
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
+#ifdef DS4_OPENGL
+    if (full) {
+        opt(fp, c, "--warm-weights", "Touch resident weights at startup to reduce first-use stalls.");
+    }
+#else
     opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Default: CUDA TP 2048; PRO long prompts 8192; others 4096.");
     if (full) {
         if (tool == DS4_HELP_EVAL || tool == DS4_HELP_BENCH) {
@@ -202,6 +219,7 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
             opt(fp, c, "--expert-profile FILE", "Metal-only: write routed expert locality/cache simulation JSON.");
         }
     }
+#endif
     fputc('\n', fp);
 }
 
@@ -214,12 +232,18 @@ static void print_sampling(FILE *fp, const help_colors *c, bool full, ds4_help_t
     opt(fp, c, "--top-p F", "Nucleus sampling probability.");
     opt(fp, c, "--min-p F", "Keep tokens scoring at least F times the top token.");
     opt(fp, c, "--seed N", "Sampling seed for reproducible non-greedy runs.");
+#ifdef DS4_OPENGL
+    (void)tool;
+    opt(fp, c, "--think", "Use normal thinking mode.");
+    opt(fp, c, "--think-max", "Use maximum thinking with a context of at least 393216 tokens.");
+#else
     para(fp, c, "Qwen4-35B uses top-k 20 and min-p 0. Thinking uses temperature 1 and top-p 0.95. Direct replies use temperature 0.7, top-p 0.8, and presence penalty 1.5.");
     para(fp, c, "GLM CLI and agent runs default to temperature 1.0, top-p 0.95, and min-p 0 unless those options are set explicitly.");
     opt(fp, c, "--think", "Use normal thinking mode (V4.1: effort 75).");
     opt(fp, c, "--think-max", "Use maximum thinking (V4.1: 100; V4: requires ctx >= 393216).");
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT)
         opt(fp, c, "--think-level N", "V4.1 thinking effort, 1..100; 0 disables thinking.");
+#endif
     opt(fp, c, "--nothink", "Disable thinking and ask for direct replies.");
     if (full) {
         opt(fp, c, "-sys, --system TEXT", "System prompt. Empty string disables the default where supported.");
@@ -288,18 +312,26 @@ static void print_cli_diagnostics(FILE *fp, const help_colors *c) {
     opt(fp, c, "--dump-logprobs FILE", "Write greedy continuation top-logprobs as JSON.");
     opt(fp, c, "--logprobs-top-k N", "Alternatives stored by --dump-logprobs. Default: 20");
     opt(fp, c, "--decode-consistency N", "Compare N-token decode logits with a fresh full prefill.");
+#ifndef DS4_OPENGL
     opt(fp, c, "--expert-profile FILE", "Metal-only: write routed expert locality/cache simulation JSON.");
+#endif
     opt(fp, c, "--perplexity-file FILE", "Print log perplexity (avg_nll) and perplexity (ppl) for raw text. Use the first 32 tokens as context and score up to -n more.");
+#ifndef DS4_OPENGL
     opt(fp, c, "--imatrix-dataset FILE", "Rendered prompt dataset for imatrix collection.");
     opt(fp, c, "--imatrix-out FILE", "Write llama-compatible routed-MoE imatrix .dat.");
     opt(fp, c, "--imatrix-max-prompts N", "Stop imatrix collection after N prompts.");
     opt(fp, c, "--imatrix-max-tokens N", "Stop imatrix collection after N prompt tokens.");
     opt(fp, c, "--imatrix-min-expert-samples N", "Continue until every routed expert has N samples.");
+#endif
     opt(fp, c, "--head-test", "Run the output HC/logits head after the native slice.");
+#ifdef DS4_OPENGL
+    opt(fp, c, "--first-token-test", "Run a whole-model pass for the first prompt token.");
+#else
     opt(fp, c, "--first-token-test", "Run exact CPU whole-model pass for the first prompt token.");
     opt(fp, c, "--metal-graph-test", "Compare first GPU-resident graph stages with CPU.");
     opt(fp, c, "--metal-graph-full-test", "Run the GPU-resident self-token graph across all layers.");
     opt(fp, c, "--metal-graph-prompt-test", "Compare CPU and GPU graph logits for the full prompt.");
+#endif
     fputc('\n', fp);
 }
 
@@ -429,7 +461,10 @@ static void print_eval_specific(FILE *fp, const help_colors *c) {
 static bool tool_has_topic(ds4_help_tool tool, const char *topic) {
     if (!topic) return true;
     if (streq(topic, "all")) return true;
-    if (streq(topic, "runtime") || streq(topic, "distributed")) return true;
+    if (streq(topic, "runtime")) return true;
+#ifndef DS4_OPENGL
+    if (streq(topic, "distributed")) return true;
+#endif
     if (streq(topic, "sampling"))
         return tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_EVAL;
     if (streq(topic, "steering"))
@@ -466,7 +501,8 @@ static void print_more_info(FILE *fp, const help_colors *c, ds4_help_tool tool) 
     more_line(fp, c, "Runtime full info:", "runtime");
     if (tool_has_topic(tool, "sampling"))
         more_line(fp, c, "Sampling full info:", "sampling");
-    more_line(fp, c, "Distributed inference:", "distributed");
+    if (tool_has_topic(tool, "distributed"))
+        more_line(fp, c, "Distributed inference:", "distributed");
     if (tool_has_topic(tool, "steering"))
         more_line(fp, c, "Steering full info:", "steering");
     if (tool == DS4_HELP_DS4) {
@@ -494,6 +530,21 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
         opt(fp, c, "worker", "./ds4 --role worker --layers 21:output --coordinator 192.168.0.181 9000 -m ds4flash.gguf");
         opt(fp, c, "coordinator", "./ds4 --role coordinator --layers 0:20 --listen 0.0.0.0 9000 -p \"Hello\" -m ds4flash.gguf");
     } else if (topic_is(topic, "runtime")) {
+#ifdef DS4_OPENGL
+        if (tool == DS4_HELP_SERVER) {
+            opt(fp, c, "OpenGL API", "./ds4-server --opengl -m ds4flash.gguf");
+            opt(fp, c, "Qwen4", "./ds4-server --opengl -m gguf/Qwen4-35B-A3B-Q4_K-Routed-BF16.gguf --ctx 2048");
+        } else if (tool == DS4_HELP_AGENT) {
+            opt(fp, c, "agent", "./ds4-agent --opengl -m ds4flash.gguf");
+        } else if (tool == DS4_HELP_BENCH) {
+            opt(fp, c, "bench", "./ds4-bench --opengl --prompt-file long.txt");
+        } else if (tool == DS4_HELP_EVAL) {
+            opt(fp, c, "eval", "./ds4-eval --opengl --questions 1");
+        } else {
+            opt(fp, c, "OpenGL", "./ds4 --opengl -m ds4flash.gguf -p \"Hello\"");
+            opt(fp, c, "CPU", "./ds4 --cpu -m ds4flash.gguf -p \"Hello\"");
+        }
+#else
         if (tool == DS4_HELP_SERVER) {
             opt(fp, c, "Metal API", "./ds4-server -m ds4flash.gguf --metal --ctx 100000");
             opt(fp, c, "quiet API", "./ds4-server --power 60 --host 127.0.0.1 --port 8000");
@@ -510,6 +561,7 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
             opt(fp, c, "Metal", "./ds4 -m ds4flash.gguf --metal -c 100000");
             opt(fp, c, "quiet thermals", "./ds4 -p \"Summarize README\" --power 50");
         }
+#endif
     } else if (topic_is(topic, "steering")) {
         opt(fp, c, "steer FFN", "./ds4 -p \"Write tersely\" --dir-steering-file dir.bin --dir-steering-ffn 0.8");
     } else if (tool == DS4_HELP_SERVER || topic_is(topic, "api") || topic_is(topic, "kv-cache")) {
@@ -537,7 +589,7 @@ static void print_topic(FILE *fp, const help_colors *c, ds4_help_tool tool, cons
         print_model_runtime(fp, c, tool, true);
         if (tool_has_topic(tool, "sampling")) print_sampling(fp, c, true, tool);
         if (tool_has_topic(tool, "steering")) print_steering(fp, c);
-        print_distributed(fp, c);
+        if (tool_has_topic(tool, "distributed")) print_distributed(fp, c);
         if (tool == DS4_HELP_DS4) {
             print_cli_specific(fp, c, true);
             print_cli_commands(fp, c);

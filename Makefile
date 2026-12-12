@@ -418,6 +418,8 @@ help:
 	@echo "  make cuda CUDA_ARCH=sm_N Build CUDA with an explicit nvcc -arch value"
 	@echo "  make strix-halo          Build ROCm for Strix Halo / gfx1151"
 	@echo "  make rocm                Alias for make strix-halo"
+	@echo "  make opengl              Build Linux OpenGL 4.3 + host inference (DeepSeek V4, Qwen4-35B)"
+	@echo "  make test-opengl         Compare Q8_0 and BF16 projections against CPU without a model"
 	@echo "  make test-mxfp4-rocm     Build and run the synthetic ROCm MXFP4 MoE test"
 	@echo "  make test-rocm           Core regression suite on ROCm-only hosts"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
@@ -448,6 +450,44 @@ strix-halo:
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
 
 rocm: strix-halo
+
+# No graph backend or CUDA toolchain is required. Keep build-specific objects
+# separate so switching between 'make cpu' and 'make opengl' is safe.
+.PHONY: opengl test-opengl
+OPENGL_FLAGS = $(CFLAGS) -DDS4_NO_GPU -DDS4_OPENGL
+OPENGL_LIBS = $(LDLIBS) -lEGL -lGL
+HOST_OBJS = $(filter-out ds4_cpu.o,$(CPU_CORE_OBJS))
+OPENGL_CORE = ds4_gl.o ds4_opengl.o ds4_help_gl.o $(HOST_OBJS)
+OPENGL_FRONTENDS = ds4_cli_gl.o ds4_server_gl.o ds4_bench_gl.o ds4_eval_gl.o ds4_agent_gl.o
+
+opengl: $(OPENGL_FRONTENDS) $(OPENGL_CORE) ds4_eval_cases.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o rax.o ds4_gpu_args_cpu.o
+	$(CC) $(CFLAGS) -o ds4 ds4_cli_gl.o ds4_prompt_prefix.o linenoise.o ds4_gpu_args_cpu.o $(OPENGL_CORE) $(OPENGL_LIBS)
+	$(CC) $(CFLAGS) -o ds4-server ds4_server_gl.o ds4_kvstore.o rax.o ds4_gpu_args_cpu.o $(OPENGL_CORE) $(OPENGL_LIBS)
+	$(CC) $(CFLAGS) -o ds4-bench ds4_bench_gl.o ds4_gpu_args_cpu.o $(OPENGL_CORE) $(OPENGL_LIBS)
+	$(CC) $(CFLAGS) -o ds4-eval ds4_eval_gl.o ds4_eval_cases.o $(OPENGL_CORE) $(OPENGL_LIBS)
+	$(CC) $(CFLAGS) -o ds4-agent ds4_agent_gl.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args_cpu.o $(OPENGL_CORE) $(OPENGL_LIBS)
+
+$(OPENGL_FRONTENDS) ds4_gl.o ds4_help_gl.o: %_gl.o: %.c
+	$(CC) $(OPENGL_FLAGS) -MMD -MP -Wno-unused-function -c -o $@ $<
+
+-include $(OPENGL_FRONTENDS:.o=.d) ds4_gl.d ds4_help_gl.d tests/test_opengl.d
+
+ds4_opengl.o: ds4_opengl.c ds4_opengl.h
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+tests/test_opengl.o: tests/test_opengl.c
+	$(CC) $(OPENGL_FLAGS) -MMD -MP -Wno-unused-function -I. -c -o $@ $<
+
+# Exercise both row and token splitting with small synthetic tensors.
+tests/ds4_opengl.o: ds4_opengl.c ds4_opengl.h
+	$(CC) $(CFLAGS) -DDS4_OPENGL_TILE_BYTES=32768 -c -o $@ $<
+
+tests/test_opengl: tests/test_opengl.o tests/ds4_opengl.o $(HOST_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(OPENGL_LIBS)
+
+test-opengl: tests/test_opengl
+	./tests/test_opengl
+	DS4_OPENGL_CACHE_MIB=0 ./tests/test_opengl
 
 # Core regression suite for ROCm-only hosts: the CUDA-specific binaries
 # (tests/test_sampling, the CUDA session/mixed-batch oracles) are not part
@@ -900,7 +940,7 @@ ds4_distributed.o: ds4_distributed.c ds4_distributed.h ds4.h ds4_ssd.h
 ds4_tp.o: ds4_tp.c ds4_tp.h ds4.h ds4_ssd.h ds4_gpu.h ds4_gpu_tp.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_tp.c
 
-ds4_help.o: ds4_help.c ds4_help.h
+ds4_help.o: ds4_help.c ds4_help.h ds4.h ds4_ssd.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_help.c
 
 ds4_prompt_prefix.o: ds4_prompt_prefix.c ds4_prompt_prefix.h ds4.h
@@ -1555,6 +1595,7 @@ ds4_cpu_test_hooks.o ds4_cuda_test_hooks.o tests/test_session_state.o \
 tests/test_session_state_gpu.o: ds4_tool_text.h
 
 clean:
+	rm -f tests/test_opengl tests/test_opengl.d *_gl.d
 	rm -f tests/test_mmvq_cuda tests/test_mmvq_rocm
 	rm -f tests/test_qwen4_ngrams
 	rm -f tests/test_qwen4_memory tests/test_qwen4_mtp_policy tests/test_qwen4_ssd_experts

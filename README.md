@@ -26,6 +26,7 @@ The repository also includes tools and data for GGUF, imatrix, quality, and spee
 * **Metal**, the primary target, on Macs with 64 GB (for Qwen Flash next) and 96 GB or more (for DeepSeek and GLM). Smaller machines can use SSD streaming. SSD streaming is also needed in order to run very large models such as full GLM 5.x (not Flash) on 128GB systems.
 * **NVIDIA CUDA**, the DGX Spark is our main gaol. DwarfStar also supports multi-GPU systems that are not supported by other backends, for instance it can run DeepSeek v4 Flash on Ada Lovelace cards.
 * **ROCm** on Strix Halo systems such as the Framework Desktop.
+* **[OpenGL 4.3 on Linux](docs/OPENGL.md)** (experimental) for DeepSeek V4 Flash, Pro and Qwen4-35B-A3B text inference. Compute shaders handle dense Q8_0 or BF16 projections while the CPU runs the rest of the model.
 
 This project would not exist without **llama.cpp and GGML**, make sure to read
 the acknowledgements section, a big thank you to Georgi Gerganov and all the
@@ -97,6 +98,7 @@ and hardware-specific setups:
 | [DGX Spark](docs/DGX_SPARK.md) | `make cuda-spark` |
 | [Strix Halo / Framework Desktop](docs/STRIX_HALO.md) | `make strix-halo` |
 | [One or more CUDA cards, including Ada/L40S](docs/CUDA_MULTI_GPU.md) | `make cuda-generic` |
+| [Linux with EGL and OpenGL 4.3](docs/OPENGL.md) | `make opengl` |
 
 For a first run on a 96 or 128 GB machine, download DeepSeek V4 Flash Q2:
 

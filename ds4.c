@@ -47,6 +47,9 @@
 #include <unistd.h>
 
 #include "ds4.h"
+#ifdef DS4_OPENGL
+#include "ds4_opengl.h"
+#endif
 #include "ds4_tool_text.h"
 #include "ds4_distributed.h"
 #include "ds4_image.h"
@@ -433,6 +436,11 @@ static const char DS4_REASONING_EFFORT_MAX_PREFIX[] =
 
 static bool ds4_backend_uses_graph(ds4_backend backend) {
     return backend == DS4_BACKEND_METAL || backend == DS4_BACKEND_CUDA;
+}
+
+/* OpenGL runs selected projections within the host prefill/decode schedule. */
+static bool ds4_backend_uses_host(ds4_backend backend) {
+    return backend == DS4_BACKEND_CPU || backend == DS4_BACKEND_OPENGL;
 }
 
 static bool ds4_backend_supports_ssd_streaming(ds4_backend backend) {
@@ -2529,6 +2537,9 @@ typedef struct {
 
 typedef struct ds4_model {
     int fd;
+#ifdef DS4_OPENGL
+    ds4_opengl *opengl;
+#endif
     const uint8_t *map;
     uint64_t size;       /* Addressable weights, excluding disk-only n-grams. */
     uint64_t file_size;
@@ -2771,6 +2782,9 @@ static bool model_get_array(const ds4_model *m, const char *key, ds4_array_ref *
 
 static void model_close(ds4_model *m) {
     if (!m) return;
+#ifdef DS4_OPENGL
+    ds4_opengl_close(m->opengl);
+#endif
     if (m->ngram_tensor && m->ngram_fd >= 0) close(m->ngram_fd);
     free(m->ngram_memory);
     free(m->kv);
@@ -9875,6 +9889,10 @@ static void matvec_q8_0_rows_prequant(
         .row0 = row0,
         .blocks = ctx_blocks,
     };
+#ifdef DS4_OPENGL
+    if (m->opengl && ds4_opengl_q8_0(m->opengl, out, ctx.data + row0 * ctx_blocks * 34,
+                                     xq, xscale, ctx_blocks, 1, n_rows, 1)) return;
+#endif
     ds4_parallel_for(n_rows, matvec_q8_0_worker, &ctx);
 }
 
@@ -9912,6 +9930,9 @@ static void matvec_q8_0_3d_slice_prequant(
         .row0 = 0,
         .blocks = blocks,
     };
+#ifdef DS4_OPENGL
+    if (m->opengl && ds4_opengl_q8_0(m->opengl, out, data, xq, xscale, blocks, 1, out_dim, 1)) return;
+#endif
     ds4_parallel_for(out_dim, matvec_q8_0_worker, &ctx);
 }
 
@@ -9963,6 +9984,11 @@ static void matvec_q8_0_pair_prequant(
         .in_dim = in_dim,
         .blocks = (in_dim + 31) / 32,
     };
+#ifdef DS4_OPENGL
+    if (m->opengl &&
+        ds4_opengl_q8_0(m->opengl, out0, ctx.data0, xq, xscale, ctx.blocks, 1, w0->dim[1], 1) &&
+        ds4_opengl_q8_0(m->opengl, out1, ctx.data1, xq, xscale, ctx.blocks, 1, w0->dim[1], 1)) return;
+#endif
     ds4_parallel_for(w0->dim[1], matvec_q8_0_pair_worker, &ctx);
 }
 
@@ -9985,6 +10011,10 @@ static void matmul_q8_0_batch_prequant(
         .out_dim = w->dim[1],
         .blocks = (w->dim[0] + 31) / 32,
     };
+#ifdef DS4_OPENGL
+    if (m->opengl && ds4_opengl_q8_0(m->opengl, out, ctx.data, xq, xscale,
+                                     ctx.blocks, 1, ctx.out_dim, n_tok)) return;
+#endif
     ds4_parallel_for(ctx.out_dim, matmul_q8_0_batch_worker, &ctx);
 }
 
@@ -10016,6 +10046,11 @@ static void matmul_q8_0_pair_batch_prequant(
         .out_dim = w0->dim[1],
         .blocks = (w0->dim[0] + 31) / 32,
     };
+#ifdef DS4_OPENGL
+    if (m->opengl &&
+        ds4_opengl_q8_0(m->opengl, out0, ctx.data0, xq, xscale, ctx.blocks, 1, ctx.out_dim, n_tok) &&
+        ds4_opengl_q8_0(m->opengl, out1, ctx.data1, xq, xscale, ctx.blocks, 1, ctx.out_dim, n_tok)) return;
+#endif
     ds4_parallel_for(ctx.out_dim, matmul_q8_0_pair_batch_worker, &ctx);
 }
 
@@ -10231,7 +10266,10 @@ static void matvec_q8_0_grouped_rows(
         .blocks = blocks,
         .rank = rank,
     };
-    ds4_parallel_for((uint64_t)n_groups * rank, matvec_q8_0_grouped_worker, &ctx);
+#ifdef DS4_OPENGL
+    if (!m->opengl || !ds4_opengl_q8_0(m->opengl, out, ctx.data, xq, xscale, blocks, n_groups, rank, 1))
+#endif
+        ds4_parallel_for((uint64_t)n_groups * rank, matvec_q8_0_grouped_worker, &ctx);
 
     free(xscale);
     free(xq);
@@ -10271,6 +10309,10 @@ static void matvec_q8_0_grouped_rows_decode_scratch(
         .blocks = blocks,
         .rank = rank,
     };
+#ifdef DS4_OPENGL
+    if (m->opengl && ds4_opengl_q8_0(m->opengl, out, ctx.data, ctx.xq, ctx.xscale,
+                                     blocks, n_groups, rank, 1)) return;
+#endif
     ds4_parallel_for((uint64_t)n_groups * rank, matvec_q8_0_grouped_worker, &ctx);
 }
 
@@ -10313,7 +10355,10 @@ static void matmul_q8_0_grouped_batch(
         .blocks = blocks,
         .rank = rank,
     };
-    ds4_parallel_for((uint64_t)n_groups * rank, matmul_q8_0_grouped_batch_worker, &ctx);
+#ifdef DS4_OPENGL
+    if (!m->opengl || !ds4_opengl_q8_0(m->opengl, out, ctx.data, xq, xscale, blocks, n_groups, rank, n_tok))
+#endif
+        ds4_parallel_for((uint64_t)n_groups * rank, matmul_q8_0_grouped_batch_worker, &ctx);
 
     free(xscale);
     free(xq);
@@ -45041,6 +45086,11 @@ static void ds4_engine_print_startup_memory(
     const uint64_t expert_reserved_bytes =
         e->ssd_streaming_prefill_headroom_bytes;
     uint64_t resident_model_bytes = e->startup_model_span_bytes;
+#ifdef DS4_OPENGL
+    /* OpenGL uses the read-only host mapping. The optional weight tile
+     * cache, logged at GL initialization, is allocated on demand. */
+    if (e->backend == DS4_BACKEND_OPENGL) resident_model_bytes = e->model.size;
+#endif
 #ifndef DS4_NO_GPU
     if (e->ssd_streaming_static_decode_map &&
         e->ssd_streaming_decode_map_bytes != 0) {
@@ -45077,12 +45127,13 @@ static void ds4_engine_print_startup_memory(
 
     fprintf(stderr,
             "%sds4: memory: KV %.2f GiB (raw %.2f + compressed %.2f) "
-            "+ buffers %.2f GiB + resident model %.2f GiB",
+            "+ buffers %.2f GiB + %s model %.2f GiB",
             green,
             ds4_bytes_to_gib(kv_bytes),
             ds4_bytes_to_gib(mem.raw_bytes),
             ds4_bytes_to_gib(mem.compressed_bytes),
             ds4_bytes_to_gib(mem.scratch_bytes),
+            e->backend == DS4_BACKEND_OPENGL ? "mapped" : "resident",
             ds4_bytes_to_gib(resident_model_bytes));
     if (dynamic_expert_cache_bytes != 0) {
         fprintf(stderr,
@@ -62727,6 +62778,23 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
     if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen4())
         return qwen4_graph_memory_estimate(ctx, prefill_chunk);
+#ifdef DS4_OPENGL
+    if (backend == DS4_BACKEND_OPENGL && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) {
+        /* Match qwen4_ref_state_init, including the recurrent and convolution
+         * histories. Each prompt token advances the same state as decode. */
+        const uint64_t layers = DS4_N_LAYER;
+        m.raw_cap = ctx;
+        m.prefill_cap = 1;
+        m.raw_bytes = (layers * (2 * DS4_N_HEAD_KV * DS4_N_HEAD_DIM + DS4_N_INDEXER_HEAD_DIM)
+                       * sizeof(float) + 3 * sizeof(uint32_t)) * ctx;
+        m.scratch_bytes = sizeof(float) *
+            (layers * (DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM * DS4_N_LIN_HEAD_DIM +
+                       (DS4_N_LIN_CONV - 1) * DS4_N_LIN_CONV_DIM) +
+             (DS4_N_PLE_CONV - 1) * DS4_N_PLE_NGRAM * DS4_N_HC * DS4_N_EMBD + 2 * DS4_N_VOCAB);
+        m.total_bytes = m.raw_bytes + m.scratch_bytes;
+        return m;
+    }
+#endif
 
     m.raw_cap = ds4_default_raw_cap(ctx);
     m.raw_bytes = (uint64_t)DS4_N_LAYER *
@@ -63229,6 +63297,7 @@ const char *ds4_backend_name(ds4_backend backend) {
         return "cuda";
 #endif
     case DS4_BACKEND_CPU:   return "cpu";
+    case DS4_BACKEND_OPENGL: return "opengl";
     }
     return "unknown";
 }
@@ -63449,6 +63518,9 @@ typedef struct {
 
 struct ds4_session {
     ds4_engine *engine;
+#ifdef DS4_OPENGL
+    struct qwen4_ref_state *qwen4_ref;
+#endif
     ds4_dist_session *distributed;
     uint64_t tp_session_id;
     uint64_t glm_reserved_graph_bytes;
@@ -64489,7 +64561,7 @@ static int payload_read_or_skip_glm_full_kv_span(FILE *fp,
 #endif
 
 static bool ds4_session_is_cpu(const ds4_session *s) {
-    return s && s->engine && s->engine->backend == DS4_BACKEND_CPU;
+    return s && s->engine && ds4_backend_uses_host(s->engine->backend);
 }
 
 static bool ds4_session_is_ds41(const ds4_session *s) {
@@ -65464,7 +65536,7 @@ static bool ds4_engine_glm_mtp_spec_enabled(const ds4_engine *e) {
 #endif
 
 bool ds4_engine_has_mtp(ds4_engine *e) {
-    return e && e->backend != DS4_BACKEND_CPU &&
+    return e && !ds4_backend_uses_host(e->backend) &&
            e->distributed.role == DS4_DISTRIBUTED_NONE &&
            e->mtp_ready;
 }
@@ -68524,6 +68596,27 @@ int ds4_engine_generate_argmax(
 #endif
     }
 
+#ifdef DS4_OPENGL
+    if (e->backend == DS4_BACKEND_OPENGL && ds4_model_is_qwen4()) {
+        ds4_session *s = NULL;
+        char err[256] = {0};
+        if (ds4_session_create(&s, e, ctx_size) != 0) return 1;
+        ds4_session_set_progress(s, progress, progress_ud);
+        int rc = ds4_session_sync(s, prompt, err, sizeof(err));
+        for (int i = 0; !rc && i < n_predict && ds4_session_pos(s) < ctx_size; i++) {
+            const int token = ds4_session_argmax(s);
+            if (token < 0) { rc = 1; break; }
+            if (ds4_token_is_stop(e, token)) break;
+            if (emit) emit(emit_ud, token);
+            if (i + 1 == n_predict || ds4_session_pos(s) + 1 >= ctx_size) break;
+            rc = ds4_session_eval(s, token, err, sizeof(err));
+        }
+        if (rc) fprintf(stderr, "ds4: Qwen4 generation failed: %s\n", err);
+        if (done) done(emit_ud);
+        ds4_session_free(s);
+        return rc;
+    }
+#endif
     return generate_raw_swa_cpu(model, vocab, weights, prompt, n_predict,
                                 ctx_size,
                                 e->directional_steering_dirs,
@@ -70281,6 +70374,10 @@ int ds4_engine_metal_graph_prompt_test(ds4_engine *e, const ds4_tokens *prompt, 
 }
 
 int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *prompt) {
+    if (e->backend == DS4_BACKEND_OPENGL && ds4_model_is_qwen4()) {
+        fprintf(stderr, "ds4: Qwen4 uses --first-token-test for logits diagnostics\n");
+        return 1;
+    }
     if (!engine_legacy_graph_test_supported(e)) return 1;
     if (!prompt || prompt->len <= 0) {
         fprintf(stderr, "ds4: head test requires a non-empty prompt\n");
@@ -70379,10 +70476,10 @@ int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *prompt) {
 }
 
 /* ------------------------------------------------------------------------
- * Qwen3.8-Flash-Next CPU reference: f32, one token at a time, every
- * projection a plain row dot product over dequantized weights.  It is the
- * parity oracle for the Metal graph, not an
- * inference path.  Weight layouts follow the llama.cpp qwen4exp GGUF: GDN
+ * Qwen host reference: f32, one token at a time. CPU diagnostics serve as
+ * the parity oracle for the GPU graphs. OpenGL sessions share this schedule
+ * and dispatch large BF16 projections to a compute shader.
+ * Weight layouts follow the llama.cpp qwen4exp GGUF: GDN
  * value heads are tiled (v-head j pairs with k-head j % n_k_heads), norm
  * gammas except ssm_norm are folded to 1+w, ssm_a holds -exp(A_log).
  * --------------------------------------------------------------------- */
@@ -70515,18 +70612,43 @@ static void qwen4_ref_row(const ds4_model *m, const ds4_tensor *t, uint64_t row,
     }
 }
 
+typedef struct {
+    const ds4_model *model;
+    const ds4_tensor *weights;
+    uint64_t row0;
+    const float *x;
+    float *out;
+} qwen4_ref_matvec_ctx;
+
+static void qwen4_ref_matvec_worker(void *arg, uint64_t start, uint64_t end) {
+    const qwen4_ref_matvec_ctx *ctx = arg;
+    const uint64_t n = ctx->weights->dim[0];
+    float *row = xmalloc(n * sizeof(float));
+    for (uint64_t r = start; r < end; r++) {
+        qwen4_ref_row(ctx->model, ctx->weights, ctx->row0 + r, row);
+        double acc = 0.0;
+        for (uint64_t i = 0; i < n; i++) acc += (double)row[i] * ctx->x[i];
+        ctx->out[r] = (float)acc;
+    }
+    free(row);
+}
+
 static void qwen4_ref_matvec_rows(
         const ds4_model *m, const ds4_tensor *w, uint64_t row0, uint64_t n_rows,
         const float *x, float *out) {
-    const uint64_t n = w->dim[0];
-    float *row = xmalloc(n * sizeof(float));
-    for (uint64_t r = 0; r < n_rows; r++) {
-        qwen4_ref_row(m, w, row0 + r, row);
-        double acc = 0.0;
-        for (uint64_t i = 0; i < n; i++) acc += (double)row[i] * x[i];
-        out[r] = (float)acc;
+    qwen4_ref_matvec_ctx ctx = {m, w, row0, x, out};
+#ifdef DS4_OPENGL
+    if (m->opengl) {
+        const uint64_t n = w->dim[0];
+        if (w->type == DS4_TENSOR_BF16 && n_rows * n >= 65536) {
+            const uint16_t *data = tensor_data(m, w);
+            if (ds4_opengl_bf16(m->opengl, out, data + row0 * n, x, n, n_rows)) return;
+        }
+        ds4_parallel_for(n_rows, qwen4_ref_matvec_worker, &ctx);
+        return;
     }
-    free(row);
+#endif
+    qwen4_ref_matvec_worker(&ctx, 0, n_rows);
 }
 
 static void qwen4_ref_matvec(const ds4_model *m, const ds4_tensor *w, const float *x, float *out) {
@@ -70573,7 +70695,7 @@ static float qwen4_ref_softplus(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
-typedef struct {
+typedef struct qwen4_ref_state {
     uint32_t cap;
     float *lin_state;   /* [layer][Hv][Dk][Dv] */
     float *lin_hist;    /* [layer][K-1][conv_dim], oldest first, raw qkv */
@@ -74197,6 +74319,20 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
 static int ds4_engine_open_internal(ds4_engine **out,
                                      const ds4_engine_options *opt,
                                      const ds4_gpu_config *gpu_cfg) {
+    if (opt->backend == DS4_BACKEND_OPENGL) {
+#ifndef DS4_OPENGL
+        fprintf(stderr, "ds4: OpenGL support requires a Linux build with make opengl\n");
+        *out = NULL;
+        return 1;
+#else
+        if (gpu_cfg || opt->tp.role != DS4_TP_NONE || opt->distributed.role != DS4_DISTRIBUTED_NONE ||
+            (opt->mtp_path && opt->mtp_path[0]) || opt->glm_mtp || opt->dspark) {
+            fprintf(stderr, "ds4: OpenGL supports single-device inference without MTP or DSpark\n");
+            *out = NULL;
+            return 1;
+        }
+#endif
+    }
     ds4_engine *e = xcalloc(1, sizeof(*e));
 #if defined(DS4_ROCM_BUILD) && !defined(DS4_NO_GPU)
     g_glm_rocm_guard_available_baseline = 0;
@@ -74344,6 +74480,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
         return 1;
     }
     config_validate_model(&e->model);
+#ifdef DS4_OPENGL
+    if (e->backend == DS4_BACKEND_OPENGL && !opt->inspect_only &&
+        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 && DS4_MODEL_VARIANT != DS4_VARIANT_QWEN4_35B) {
+        fprintf(stderr, "ds4: OpenGL inference supports DeepSeek V4 Flash, Pro and Qwen4-35B-A3B\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
+#endif
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     /* V4.1's model views are read-only to the GPU: untracked by default */
     if (e->backend == DS4_BACKEND_METAL)
@@ -74353,6 +74498,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
     if (DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B && e->glm_mtp)
         e->dspark_exact_sampling = true;
     if (ds4_model_is_qwen4() && !opt->inspect_only) {
+#ifdef DS4_OPENGL
+        if (e->backend == DS4_BACKEND_OPENGL && (e->directional_steering_file ||
+            e->ssd_streaming || e->power_percent != 100 || load_slice)) {
+            fprintf(stderr, "ds4: Qwen4 OpenGL requires the complete text model without "
+                            "steering, SSD expert streaming or power throttling\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+#endif
         if (e->ssd_streaming && (e->ssd_streaming_full_layers || e->ssd_streaming_preload_experts)) {
             fprintf(stderr, "ds4: Qwen SSD fills its expert cache on demand; full resident layers "
                             "and popularity preload are not supported\n");
@@ -74361,6 +74516,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         const bool backend_ok =
+#ifdef DS4_OPENGL
+            (e->backend == DS4_BACKEND_OPENGL && DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B) ||
+#endif
 #ifdef DS4_HAS_QWEN4_GPU
             e->backend == DS4_BACKEND_METAL || e->backend == DS4_BACKEND_CUDA ||
 #endif
@@ -74634,7 +74792,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
             *out = e;
             return 0;
         }
-        if (opt->first_token_test) {
+        if (opt->first_token_test && e->backend != DS4_BACKEND_OPENGL) {
             if (e->backend != DS4_BACKEND_CPU && e->backend != DS4_BACKEND_METAL && e->backend != DS4_BACKEND_CUDA) {
                 fprintf(stderr, "ds4: Qwen3.8 first-token test needs CPU, Metal, CUDA or ROCm\n");
                 ds4_engine_close(e);
@@ -74837,7 +74995,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = e;
         return 0;
     }
-    if (e->backend == DS4_BACKEND_CPU && !cpu_load_directional_steering(e)) {
+    if (ds4_backend_uses_host(e->backend) && !cpu_load_directional_steering(e)) {
         ds4_engine_close(e);
         *out = NULL;
         return 1;
@@ -75634,6 +75792,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
 #endif
 
+#ifdef DS4_OPENGL
+    if (e->backend == DS4_BACKEND_OPENGL && !opt->inspect_only) {
+        e->model.opengl = ds4_opengl_open();
+        if (!e->model.opengl) {
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+    }
+#endif
     if (!opt->inspect_only) {
         ds4_engine_print_startup_memory(e, opt->context_size);
     }
@@ -76802,12 +76970,18 @@ static int ds4_session_tp_register(ds4_session *s) {
 
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0) return 1;
-    if (e->backend == DS4_BACKEND_CPU) {
+    if (ds4_backend_uses_host(e->backend)) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
             fprintf(stderr, "ds4: GLM sessions currently require a graph backend\n");
             return 1;
         }
+#ifdef DS4_OPENGL
+        const bool qwen4_gl = e->backend == DS4_BACKEND_OPENGL && e->model.opengl &&
+                              DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
+        if (ds4_model_is_qwen4() && !qwen4_gl) {
+#else
         if (ds4_model_is_qwen4()) {
+#endif
             fprintf(stderr, "ds4: Qwen3.8 sessions require Metal, CUDA or ROCm\n");
             return 1;
         }
@@ -76820,8 +76994,16 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         s->ctx_size = ctx_size;
         s->prefill_cap = ds4_prefill_cap_for_prompt(ctx_size,
                                                      e->prefill_chunk);
-        kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
-        cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
+#ifdef DS4_OPENGL
+        if (qwen4_gl) {
+            /* Allocate the recurrent buffers on the first sync. */
+            s->qwen4_ref = xcalloc(1, sizeof(*s->qwen4_ref));
+        } else
+#endif
+        {
+            kv_cache_init(&s->cpu_cache, (uint32_t)ctx_size, 0);
+            cpu_decode_scratch_init(&s->cpu_scratch, (uint32_t)ctx_size);
+        }
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
         if (!ds4_session_tp_register(s)) {
@@ -77345,6 +77527,12 @@ void ds4_session_free(ds4_session *s) {
     ds4_session_print_dspark_stats(s);
 #endif
     ds4_dist_session_free(s->distributed);
+#ifdef DS4_OPENGL
+    if (s->qwen4_ref) {
+        qwen4_ref_state_free(s->qwen4_ref);
+        free(s->qwen4_ref);
+    } else
+#endif
     if (ds4_session_is_cpu(s)) {
         kv_cache_free(&s->cpu_cache);
         cpu_decode_scratch_free(&s->cpu_scratch);
@@ -79377,6 +79565,45 @@ int ds4_session_sync_multimodal(
     return rc;
 }
 
+#ifdef DS4_OPENGL
+static int qwen4_opengl_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
+    ds4_engine *e = s->engine;
+    /* Recurrent state can only be extended in place. A rewind, invalidation
+     * or changed prefix needs a fresh state, including the PLE history. */
+    const int start = s->checkpoint_valid && ds4_tokens_starts_with(prompt, &s->checkpoint)
+                      ? s->checkpoint.len : 0;
+    if (start == prompt->len) return 0;
+    for (int i = start; i < prompt->len; i++) {
+        if ((uint32_t)prompt->v[i] >= DS4_N_VOCAB) {
+            snprintf(err, errlen, "token id %d at position %d is outside the vocabulary", prompt->v[i], i);
+            return 1;
+        }
+    }
+    if (start == 0) {
+        qwen4_ref_state_free(s->qwen4_ref);
+        qwen4_ref_state_init(s->qwen4_ref, (uint32_t)s->ctx_size);
+        s->checkpoint.len = 0;
+    }
+    /* Only the last row produces logits. A partially evaluated prompt
+     * cannot be sampled or reused as a valid checkpoint. */
+    s->checkpoint_valid = false;
+    for (int i = start; i < prompt->len; i++) {
+        if (ds4_session_cancelled(s)) {
+            ds4_session_invalidate(s);
+            snprintf(err, errlen, "interrupted");
+            return DS4_SESSION_SYNC_INTERRUPTED;
+        }
+        bool last = i + 1 == prompt->len;
+        qwen4_ref_forward_token(&e->model, &e->weights, s->qwen4_ref,
+                                prompt->v[i], (uint32_t)i, last ? s->logits : NULL, NULL, NULL);
+        token_vec_push(&s->checkpoint, prompt->v[i]);
+        s->checkpoint_valid = last;
+        ds4_session_report_progress(s, "prefill_chunk", i + 1, prompt->len);
+    }
+    return 0;
+}
+#endif
+
 static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
     if (!s || !prompt) {
         snprintf(err, errlen, "missing session or prompt");
@@ -79565,6 +79792,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         s->mtp_draft_valid = false;
         return 0;
     }
+#endif
+#ifdef DS4_OPENGL
+    if (s->qwen4_ref) return qwen4_opengl_sync(s, prompt, err, errlen);
 #endif
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
@@ -81688,6 +81918,19 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                      err,
                                      errlen);
     }
+#ifdef DS4_OPENGL
+    if (s->qwen4_ref) {
+        if (!s->checkpoint_valid || (uint32_t)s->checkpoint.len >= s->qwen4_ref->cap ||
+            (uint32_t)token >= DS4_N_VOCAB) {
+            snprintf(err, errlen, "invalid Qwen4 decode at position %d for token %d", s->checkpoint.len, token);
+            return 1;
+        }
+        qwen4_ref_forward_token(&s->engine->model, &s->engine->weights, s->qwen4_ref,
+                                token, (uint32_t)s->checkpoint.len, s->logits, NULL, NULL);
+        token_vec_push(&s->checkpoint, token);
+        return 0;
+    }
+#endif
     if (ds4_session_is_cpu(s)) {
         ds4_engine *e = s->engine;
         forward_token_raw_swa_cpu_decode_scratch(s->logits,
